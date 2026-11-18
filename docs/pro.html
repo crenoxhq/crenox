@@ -330,6 +330,31 @@
             border-color: var(--c-border-strong);
         }
 
+        .release-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.55rem;
+            font-family: var(--font-mono);
+            font-size: 0.74rem;
+            font-weight: 700;
+            color: var(--c-black);
+            text-decoration: none;
+            background: var(--c-card);
+            backdrop-filter: var(--glass-blur);
+            -webkit-backdrop-filter: var(--glass-blur);
+            border: 1px solid var(--c-border-strong);
+            padding: 0.42rem 0.95rem;
+            border-radius: 100px;
+            box-shadow: var(--glass-specular), var(--glass-shadow);
+            margin-bottom: 1.15rem;
+            transition: all 0.2s ease;
+        }
+
+        .release-pill:hover {
+            border-color: var(--c-black);
+            transform: translateY(-1px);
+        }
+
         .theme-toggle-btn {
             display: inline-flex;
             align-items: center;
@@ -434,8 +459,22 @@
 
         @media (max-width: 768px) {
             .nav-wrapper {
-                padding: 0.45rem 1rem;
-                gap: 0.5rem;
+                width: calc(100% - 1.25rem);
+                padding: 0.45rem 0.85rem;
+                gap: 0.4rem;
+            }
+
+            .nav-logo {
+                gap: 0.42rem;
+            }
+
+            .nav-controls {
+                gap: 0.35rem;
+            }
+
+            .nav-enterprise-link {
+                font-size: 0.68rem;
+                padding: 0.28rem 0.56rem;
             }
 
             .nav-links {
@@ -445,6 +484,32 @@
             .nav-link {
                 font-size: 0.78rem;
                 padding: 0.4rem 0.6rem;
+            }
+        }
+
+        @media (max-width: 520px) {
+            .nav-wrapper {
+                width: calc(100% - 1rem);
+                padding: 0.42rem 0.68rem;
+                gap: 0.25rem;
+            }
+
+            .logo-text {
+                font-size: 0.88rem;
+            }
+
+            .header-tag {
+                font-size: 0.58rem;
+                padding: 0.1rem 0.32rem;
+            }
+
+            .nav-controls {
+                gap: 0.22rem;
+            }
+
+            .nav-enterprise-link {
+                font-size: 0.62rem;
+                padding: 0.24rem 0.46rem;
             }
         }
 
@@ -907,6 +972,8 @@
             border-radius: 18px;
             box-shadow: var(--glass-specular), var(--glass-shadow);
             overflow-x: auto;
+            max-width: 100%;
+            min-width: 0;
         }
 
         .matrix-tbl {
@@ -1374,7 +1441,8 @@
 
         .footer-nav {
             display: flex;
-            gap: 1.5rem;
+            flex-wrap: wrap;
+            gap: 0.85rem 1.35rem;
         }
 
         .footer-nav a {
@@ -1593,6 +1661,7 @@
                 <a href="#specifications" class="nav-link">Entitlements</a>
                 <a href="#settlement" class="nav-link">Settlement Rails</a>
                 <a href="#procurement" class="nav-link">Procurement Desk</a>
+                <a href="release-v1.0.1.html" class="nav-link">Beta v1.0.1-beta</a>
                 <a href="wild.html" class="nav-link" style="font-weight: bold; color: var(--c-black);">In the Wild</a>
             </div>
         </div>
@@ -1602,6 +1671,11 @@
         <!-- Document Header / Hero -->
         <section class="doc-header">
             <div class="container">
+                <a href="release-v1.0.1.html" class="release-pill">
+                    <span class="tag-mono" style="margin:0;">BETA PRE-RELEASE</span>
+                    <span>v1.0.1-beta &middot; Protection v1.1 &middot; Offline Leases &amp; Repo Context</span>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                </a>
                 <div class="doc-meta">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: -1px; margin-right: 0.35rem;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Enterprise Technical Specification &bull; Commercial Licensing &amp; Free 30-Day Trial
                 </div>
@@ -1888,6 +1962,62 @@
                         </video>
                     </div>
                     <div class="media-caption">Full product walkthrough — from workstation interception to fleet history redaction</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Release Milestones Band -->
+        <section id="releases" class="section">
+            <div class="container">
+                <div class="section-tag">
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: -1px; margin-right: 0.35rem;"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Release Engineering
+                </div>
+                <h2 class="section-title">What&rsquo;s New in Crenox Pro (v1.0.0 GA &rarr; v1.0.1-beta)</h2>
+                <p class="section-desc">
+                    Production GA baseline (<code>v1.0.0</code>) alongside the public <strong>v1.0.1-beta pre-release</strong> testing offline lease controls, repository-scoped bypass attribution, and Protection v1.1 self-healing.
+                </p>
+
+                <div class="specs-grid">
+                    <div class="spec-card">
+                        <div class="spec-head">
+                            <span class="spec-binary-name">v1.0.1-beta / PROTECTION v1.1</span>
+                            <span class="spec-role">Beta Pre-Release</span>
+                        </div>
+                        <h3>Offline Leases, Repository Context &amp; Protection v1.1</h3>
+                        <p>
+                            Available on the <code>beta</code> OTA channel and GitHub Pre-Releases: centrally governed offline lease windows (1&ndash;8760 hours), repository attribution across bypass workflows, Git worktree support, seat-preserving updates, and in-place upgrades from v1.0.0.
+                        </p>
+                        <div class="spec-card-media" style="margin-bottom: 1.25rem;">
+                            <div class="media-frame">
+                                <img src="img/v1.0.1/console-engine-settings.webp" alt="Crenox Pro v1.0.1-beta Fleet Security Enforcement showing Offline Workstation Lease Hours set to 72" width="1920" height="1080" loading="lazy" decoding="async">
+                            </div>
+                            <div class="media-caption">Engine Settings &mdash; Fleet Security Enforcement &amp; Offline Workstation Lease</div>
+                        </div>
+                        <a href="release-v1.0.1.html" class="btn btn-black" style="align-self: flex-start;">
+                            Open v1.0.1-beta Pre-Release Preview
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-left: 0.4rem;"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                        </a>
+                    </div>
+
+                    <div class="spec-card">
+                        <div class="spec-head">
+                            <span class="spec-binary-name">v1.0.0 GA</span>
+                            <span class="spec-role">Current Production Baseline</span>
+                        </div>
+                        <h3>Enterprise Fleet Core &amp; Hardware Node-Locking</h3>
+                        <p>
+                            Delivered production general availability with centralized workstation RBAC, pre-compiled detection catalog governance, signed OTA manifests, immutable restore-backed history redaction, and tamper-evident audit logging.
+                        </p>
+                        <div class="spec-card-media" style="margin-bottom: 1.25rem;">
+                            <div class="media-frame">
+                                <img src="img/console-11-license-quotas.webp" alt="Signed commercial license and seat quotas in Crenox Pro" width="1920" height="1080" loading="lazy" decoding="async">
+                            </div>
+                            <div class="media-caption">Commercial license verification, seat quota allocation, and entitled enterprise flags</div>
+                        </div>
+                        <a href="https://github.com/crenoxhq/crenox-pro/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="align-self: flex-start;">
+                            View Full Enterprise Changelog
+                        </a>
+                    </div>
                 </div>
             </div>
         </section>
@@ -2394,6 +2524,7 @@
             <p>&copy; 2026 CrenoxHQ. All rights reserved. Governed under the <a href="https://github.com/crenoxhq/crenox-pro/blob/main/COMMERCIAL_EULA.md" target="_blank" rel="noopener noreferrer" style="color: var(--c-secondary); text-decoration: underline;">Commercial EULA</a>.</p>
             <div class="footer-nav">
                 <a href="index.html">Open-Source Core</a>
+                <a href="release-v1.0.1.html">Beta v1.0.1-beta</a>
                 <a href="https://github.com/crenoxhq/crenox" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
                 <a href="https://github.com/crenoxhq/crenox-pro" target="_blank" rel="noopener noreferrer">Crenox Pro Repository</a>
                 <a href="https://github.com/crenoxhq/crenox-pro/blob/main/COMMERCIAL_EULA.md" target="_blank" rel="noopener noreferrer">Commercial EULA</a>
@@ -2628,7 +2759,6 @@
                 feedback.innerText = 'Invalid Master Node ID format. Please paste the exact output from "./crenox-master fingerprint" (format: CNX-XXXX-XXXX-XXXX-XXXX with 4 hex characters in each block).';
                 return;
             }
-        }
         }
 
         var tierKey = document.getElementById('selected-tier').value;
