@@ -2,6 +2,8 @@ package config
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -97,5 +99,85 @@ func TestConfig_ValidatePrivate(t *testing.T) {
 	}
 	if _, err := c10.validate(); err != nil {
 		t.Errorf("unexpected error for CRITICAL severity: %v", err)
+	}
+
+	// NaN / Inf threshold rejected
+	if _, err := (&Config{EntropyThreshold: math.NaN()}).validate(); err == nil {
+		t.Error("expected error for NaN entropy threshold")
+	}
+	if _, err := (&Config{EntropyThreshold: math.Inf(1)}).validate(); err == nil {
+		t.Error("expected error for +Inf entropy threshold")
+	}
+
+	// MaxFileSizeBytes == 0 resets to DefaultMaxFileSizeBytes
+	cfgZero, err := (&Config{EntropyThreshold: 4.5, MaxFileSizeBytes: 0}).validate()
+	if err != nil {
+		t.Fatalf("unexpected validation error for zero MaxFileSizeBytes: %v", err)
+	}
+	if cfgZero.MaxFileSizeBytes != DefaultMaxFileSizeBytes {
+		t.Errorf("expected MaxFileSizeBytes=0 to reset to %d, got %d", DefaultMaxFileSizeBytes, cfgZero.MaxFileSizeBytes)
+	}
+
+	// Invalid ExcludePaths glob rejected
+	if _, err := (&Config{EntropyThreshold: 4.5, ExcludePaths: []string{"["}}).validate(); err == nil {
+		t.Error("expected error for invalid ExcludePaths glob")
+	}
+	if _, err := (&Config{EntropyThreshold: 4.5, ExcludePaths: []string{""}}).validate(); err == nil {
+		t.Error("expected error for empty ExcludePaths entry")
+	}
+
+	// Duplicate custom signature ID rejected
+	cDup := &Config{
+		EntropyThreshold: 4.5,
+		CustomSignatures: []CustomSignature{
+			{ID: "dup-id", Prefix: "abc"},
+			{ID: "dup-id", Prefix: "def"},
+		},
+	}
+	if _, err := cDup.validate(); err == nil {
+		t.Error("expected error for duplicate custom signature ID")
+	}
+
+	// Non-ASCII custom signature prefix rejected
+	cNonASCII := &Config{
+		EntropyThreshold: 4.5,
+		CustomSignatures: []CustomSignature{
+			{ID: "non-ascii", Prefix: "key_✓"},
+		},
+	}
+	if _, err := cNonASCII.validate(); err == nil {
+		t.Error("expected error for non-ASCII custom signature prefix")
+	}
+}
+
+func TestFindConfigFile_WalksUpwardToGitBoundary(t *testing.T) {
+	outerDir := t.TempDir()
+	// Place a config outside the git repo that must NOT be picked up.
+	if err := os.WriteFile(filepath.Join(outerDir, DefaultConfigFileName), []byte("entropy_threshold: 1.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	repoDir := filepath.Join(outerDir, "repo")
+	subDir := filepath.Join(repoDir, "a", "b")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without a config inside repoDir, walking up from subDir must stop at repoDir/.git
+	// and NOT return outerDir/.crenox.yaml.
+	if got := findConfigFile(subDir); got == filepath.Join(outerDir, DefaultConfigFileName) {
+		t.Fatalf("findConfigFile escaped .git boundary and found %s", got)
+	}
+
+	// Now place .crenox.yaml in repoDir; walking up from subDir must find it.
+	repoCfg := filepath.Join(repoDir, DefaultConfigFileName)
+	if err := os.WriteFile(repoCfg, []byte("entropy_threshold: 3.3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := findConfigFile(subDir); got != repoCfg {
+		t.Fatalf("findConfigFile(%q) = %q; want %q", subDir, got, repoCfg)
 	}
 }

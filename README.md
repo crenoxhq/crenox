@@ -15,6 +15,8 @@
 
 **Statically compiled Git pre-commit secret scanner and credentials detector written in Go.**
 
+> **New in v2.2.0:** Unlimited 64KB+ streaming, full special-char password detection, zero silent Markdown/doc blind spots, `--include-tests`, and WooCommerce &amp; Bearer rules — **[View v2.2.0 Release Highlights →](https://crenoxhq.github.io/crenox/release-v2.2.0.html)**
+
 <p align="center">
   <a href="https://github.com/crenoxhq/crenox">
     <img src="https://img.shields.io/badge/Secured%20by-Crenox-E2E8F0?style=for-the-badge&logo=shield&logoColor=0F172A&labelColor=0F172A" alt="Secured by Crenox" height="38">
@@ -29,7 +31,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16011/badge)](https://www.bestpractices.dev/projects/16011)
 [![CI](https://github.com/crenoxhq/crenox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/crenoxhq/crenox/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-AGPL_3.0-4b6584)](LICENSE)
-[![Go Version](https://img.shields.io/badge/Go-1.22+-2f3542?logo=go)](https://go.dev)
+[![Go Version](https://img.shields.io/badge/Go-1.23+-2f3542?logo=go)](https://go.dev)
 
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android%2FTermux-2f3542)](#installation)
 [![Mentioned in Awesome Go](https://awesome.re/mentioned-badge.svg)](https://github.com/avelino/awesome-go)
@@ -55,7 +57,7 @@ Crenox uses a **three-tier detection pipeline** designed for speed and false pos
 
 | Tier | Engine | Purpose |
 |------|--------|---------|
-| 1 — PATTERN | Aho-Corasick automaton | Matches 135+ known secret signatures in O(n) time, zero allocations |
+| 1 — PATTERN | Aho-Corasick automaton | Matches 138 built-in rules (137 unique IDs) + BIP-39 mnemonics in O(n) time, zero allocations |
 | 2 — ENTROPY | Shannon entropy analysis | Catches unknown secrets by measuring information density (with Log2 LUT acceleration) |
 | 3 — CONTEXT | Context classifier | Suppresses false positives from comments, test files, container digests, and placeholders |
 
@@ -93,11 +95,20 @@ That is all. No configuration file required. No runtime dependencies. Works on L
 
 ## Crenox Pro
 
-For engineering teams and organizations, **Crenox Pro** provides centralized policy management, audit logging, and fleet-wide pre-commit enforcement within private infrastructure.
+For engineering teams and organizations, **Crenox Pro** extends the free local scanner with centralized policy management, tamper-resistant hook enforcement, audit logging, and safe Git history remediation inside your own private infrastructure.
+
+| Capability | Crenox Community (Free) | Crenox Pro (On-Premises Fleet) |
+|------------|--------------------------|--------------------------------|
+| Local pre-commit & CI secret scanning | Yes | Yes |
+| Bypass protection (`git commit --no-verify` detection & telemetry) | — | **Yes (Centralized monitoring & alerts)** |
+| Centralized signed `.crenox.yaml` policy & custom rules across workstations | Per-repo config | **Fleet-wide master console** |
+| Supervised Just-In-Time (JIT) exemption & bypass requests | — | **Approval workflow & audit trail** |
+| Git history redaction with automatic restore points | Manual (`--history` detection) | **Automated safe history purge & restore** |
+| Air-gapped / OIDC / enterprise audit ledger | — | **Yes (Zero external telemetry)** |
 
 https://crenoxhq.github.io/crenox/crenox-demo.mp4
 
-> **[Enterprise Licensing & Specification →](https://crenoxhq.github.io/crenox/pro.html)** &bull; **[Watch Demonstration (MP4)](https://crenoxhq.github.io/crenox/crenox-demo.mp4)**
+> **[Start a Free 30-Day Technical Pilot →](https://crenoxhq.github.io/crenox/pro.html)** &bull; **[Watch Demonstration (MP4)](https://crenoxhq.github.io/crenox/crenox-demo.mp4)**
 
 ---
 
@@ -224,13 +235,15 @@ Measured on real-world repositories with Crenox against the most popular alterna
   [Pre-flight Filters]
    - Bounded streaming queue (size 1024) to keep memory footprint bounded under concurrent load
    - Early directory pruning: walks ignore excluded paths (e.g. node_modules, vendor) on the fly
-   - Binary detection: null-byte scan of first 8 KB (isBinaryFileFast)
+   - Known-safe fast-path: generated/suppression files (.pb.go, _pb2.py, zz_generated*, doc.go, .snyk, etc.)
+   - Binary detection: null-byte scan of first 8 KB (IsBinary)
    - Extension exclusion: case-insensitive match
    - Path exclusion: filepath.Match glob patterns
+   - Test/fixture path skip (unless --include-tests is set); .md / docs/ are always scanned
    - File size cap: files > 10 MB skipped
          |
   [Tier 1 — Aho-Corasick Trie  —  internal/trie/trie.go]
-   Built once at startup via trie.Build() — allocation-free DFA matching of 135+ signatures
+   Built once at startup via trie.Build() — allocation-free DFA matching of 138 rules (137 unique IDs)
    Case-insensitive O(n) scan using a branchless 256-byte toLower lookup table
    and sync.Pool-recycled 64 KB streaming buffers to cap heap memory to ~3 MB
    BIP-39 mnemonic detection: 12/15/18/21/24 words validated against 2048-word dictionary
@@ -238,6 +251,7 @@ Measured on real-world repositories with Crenox against the most popular alterna
    Blob aggregation: 3+ consecutive high-entropy lines → single CRITICAL finding
          |
   [Tier 2 — Shannon Entropy  —  internal/entropy/entropy.go]
+   Runs independently on each line (except entropy-excluded extensions; assignment-only on JSON/YAML/etc.)
    Precomputed Log2 Look-Up Table (LUT) for O(1) symbol entropy arithmetic
    Single-pass candidate token extractor for Base64 and Hex character sets
    Base64 tokens: entropy >= entropy_threshold (default 4.5 bits/symbol)
@@ -245,13 +259,13 @@ Measured on real-world repositories with Crenox against the most popular alterna
    Skips: tokens < min_secret_length (default 20), all-identical chars, Java-style identifiers
          |
   [Tier 3 — Context Filter  —  internal/context/context.go]
-   Checks (in order): test file path → commented line → unquoted RHS in source → UUID → version string
-                    → env var placeholder → config placeholder → variable name → short alpha token
+   Checks (in order): #nosec/nolint (non-CRITICAL) → test file path → commented line → UUID → version string
+                    → env/config placeholder → variable name → short alpha token → self-assignment
    Only Real decisions are forwarded to the reporter
          |
   [Reporter  —  internal/reporter/reporter.go]
-   pretty / plain         → stderr    (human-readable, ANSI color)
-   json / sarif / gitlab  → stdout    (or directly to file if --output is used)
+   crenox scan: pretty / plain → stderr; json / sarif / gitlab-sast → stdout (or file via -o, keeping pretty progress on stderr)
+   crenox run:  all formats → stderr (stdout may be captured by Git)
          |
   exit 0 (CLEAN)  |  exit 1 (BLOCKED)
 ```
@@ -292,11 +306,16 @@ H(X) = - sum over i of P(xi) * log2(P(xi))
 | ~5.5 – 6.5 | Cryptographically random Base64 secret |
 | 8.0 | Perfectly uniform 256-symbol distribution |
 
-Crenox extracts two token classes per line:
+Tier 2 runs as an **independent per-line scan** (it does not depend on Tier 1 matches) and extracts two token classes per line:
 - **Base64 tokens** — runs of `A-Za-z0-9+/=_-`; entropy must exceed `entropy_threshold` (default 4.5).
 - **Hex tokens** — runs of `0-9a-fA-F`; must be even-length if short (< 32 characters) to filter out arbitrary non-secret hex strings; threshold is scaled: `entropy_threshold × (4.0 / 6.0)`, floor 3.0.
 
-Pre-filters applied before entropy computation: Java-style identifiers (all letters/dots/underscores) and all-identical-character tokens are discarded.
+Pre-filters and exclusions:
+- **Diversity & identifier pre-filters** — Java-style identifiers (all letters/dots/underscores), all-identical-character tokens, and low-diversity strings are discarded before entropy computation.
+- **Credential LHS boost** — when `entropy_threshold` is at the default `4.5` and an assignment LHS names a credential (`token`, `secret`, `password`, `api_key`, etc.), the threshold lowers to `4.0` to catch shorter or slightly less uniform secrets.
+- **Always entropy-excluded files** (Tier 1 pattern matching still runs): `.pem`, `.rsa`, `.crt`, `.pub`, `.nix`, `.lock`, `.sum`, `.xml`, `.html`, `.md`, `.gradle`, `.kts`, `.cmake`, `.patch`, `.diff`, `.plist`, `.editorconfig`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`. Note: `.key` files are **not** excluded from Tier 2 entropy analysis.
+- **Assignment-only entropy files** (non-assignment lines are skipped in Tier 2): `.json`, `.yaml`, `.yml`, `.toml`, `.sql`, `.txt`, `.log`.
+- **Log-line auth heuristic** — lines >= 30 bytes containing `bearer ` or `authorization:` are scanned token-by-token for high-entropy credentials.
 
 </details>
 
@@ -308,21 +327,24 @@ Pre-filters applied before entropy computation: Java-style identifiers (all lett
 | Decision | Condition |
 |----------|-----------|
 | `Real` | None of the suppression checks matched |
-| `SafeComment` | Line begins with `//` `#` `*` `/*` `<!--` `--` `;` `%` `!` |
-| `SafeTestFile` | Path ends with `_test.go` `_spec.rb` `.test.js` `.spec.ts` `.md` `.rst` `_test.py` `conftest.py`, starts with `test_` (`.py`), begins with `test-`, or contains directory: `test` `tests` `testdata` `fixtures` `__tests__` `__mocks__` `mock` `mocks` `sample` `samples` `docs` `doc` |
-| `SafeVariableName` | Variable name (left of `=` / `:=`) contains: `dummy` `fake` `mock` `placeholder` `sample` `fixture` `stub` `lorem` `foobar` `your_` `your-` `insert_` `replace_` `changeme` `redacted` `sanitized` `censored`, or variable name matches assigned value (self-assignment) |
-| `SafePlaceholder` | Token matches `$VAR`, `${VAR}`, `<...>`, `[[...]]`, `{{...}}`, `${{...}}`, redacted Bearer values (`Bearer <redacted>`), framework schema casts (`nullable|string`, `encrypted`), or Mozilla SOPS encrypted blocks (`ENC[<ALGO>,data:...]`) and Age recipient public keys (`age1...`) |
-| `SafeUUID` | Token matches UUID v4 pattern `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` |
-| `SafeVersionString` | Token begins with `digit.digit.digit` or consists of pure numeric sequences |
-| `SafeSourceRHS` | Token on RHS of assignment in programming source files is bare/unquoted (e.g. Go struct types, function calls) |
+| `SafeComment` | Line begins with `//`, `#`, `*`, `/*`, `<!--`, `--`, `;`, `%`, or `!` (outside `.npmrc`/`.netrc`/`.env`/`.json`/`.yaml`/`.yml`/dotfiles); OR line contains `#nosec` / `nolint` inside a `//`, `#`, or `/* ... */` comment outside string literals (non-`CRITICAL` findings only — `CRITICAL` Tier 1 secrets require `crenox:ignore`) |
+| `SafeTestFile` | Skipped by default unless `--include-tests` / `include_tests: true` is set. Matches test/fixture suffixes (`_test.go`, `_test.py`, `_test.rb`, `_spec.rb`, `.test.{js,ts,tsx,jsx}`, `.spec.{js,ts,tsx,jsx}`, `_spec.{js,ts,tsx,jsx}`), sample env templates (`.env.example`, `.env.sample`, `.env.template`, `.example.env`), filenames (`test_*`, `test-*`, `conftest.py`), and directory segments (`test`, `tests`, `testdata`, `fixtures`, `__tests__`, `__mocks__`, `mock`, `mocks`, `sample`, `samples`, `spec`, `specs`, `sumdb`, `apt`, `dpkg`, `node_modules`, `vendor`, plus directories containing `mock`/`fixture`/`testdata` or `test_`/`test-`/`_test`/`-test`). **Documentation and checksum files (`.md`, `README.md`, `.rst`, `docs/`, `.po`, `.sum`) are always scanned** so secrets in docs are never silently missed |
+| `SafeVariableName` | Variable name (left of `=` / `:=`) contains: `placeholder`, `fixture`, `lorem`, `foobar`, `your_`, `your-`, `insert_`, `replace_`, `changeme`, `redacted`, `sanitized`, `censored`, `example`, `alphabet`, `charset`, `digits`, `chars`, `temp_`, `tmp_`, or word-boundary `test`, `demo`, `sample`, `table`, `stub`, `mock`, `fake`, `dummy` (unless `--include-tests`); self-assignment (`auth_token: "auth_token"`); C++ mangled symbols (`_ZN`, `_ZNK`); non-secret entropy variable names (`uuid`, `hash`, `checksum`, `id`, etc.); or variable reference tokens (`autoPassword`, `mySecret`) |
+| `SafePlaceholder` | Token matches `$VAR`, `${VAR}`, `<...>`, `[[...]]`, `{{...}}`, `${{...}}`, `ConfigAttribute[...]` / `ConfigAttribute(...)`, redacted Bearer values (`Bearer <redacted>`), schema casts (`nullable\|string`, `encrypted`), MIME types, `data:` URIs, SVG path coordinates, Mozilla SOPS encrypted blocks (`ENC[<ALGO>,data:...]`), Age recipient public keys (`age1...`), or multipart form boundaries |
+| `SafeUUID` | Token matches UUID v4 pattern `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (unless in a credential assignment) |
+| `SafeVersionString` | Token begins with `digit.digit.digit`, is `@<token>` / `@sha256:` digest, pure digits, sequential character runs, or hex without `a-d`/`f` |
+| `SafeFilePath` | Unix/Windows/XDG filesystem paths (`/usr/`, `C:\`, `$XDG_...`) or multi-segment API route paths |
 
-The scanner also rejects tokens that match a `printf`-style format verb, are identical to their signature prefix, contain regex metacharacters, or (for short prefixes ≤ 3 bytes) are pure PascalCase/CamelCase with no special characters.
+Before Tier 3, the scanner (`internal/scanner/scanner.go`) also applies:
+- **Known-safe file fast-path (`isKnownSafeFile`)**: Always skips `.gdnsuppress`, `.snyk`, `.dotsettings`, `doc.go`, `cgmanifest.json`, `.git-blame-ignore-revs`, `product.json`, `.terraform.lock.hcl`, `*.pb.go`, `*.pb.gw.go`, `*_pb2.py`, `*_pb2_grpc.py`, and `zz_generated*`.
+- **Source-code quote enforcement**: In programming source files, generic signature assignments and non-assignment Base64 entropy checks require quoted string literals so unquoted variables, types, and function calls are not flagged.
+- **Token plausibility checks**: Rejects `printf`-style format verbs (`%s`, `%v`, `%d`, `%q`), tokens identical to their signature prefix, unquoted function calls (`()`), unquoted regex metacharacters, `ALL_CAPS_SNAKE_CASE` constants, and short-prefix pure PascalCase/CamelCase identifiers.
 
 </details>
 
 ### Inline Suppression
 
-Place `crenox:ignore` on the flagged line or the preceding comment line:
+Place `crenox:ignore` on the flagged line or the preceding comment line (supported comment prefixes: `//`, `#`, `/*`, `<!--`, `--`, `;`, `%`):
 
 ```go
 // crenox:ignore
@@ -336,6 +358,11 @@ apiKey := "sk_live_example_for_documentation" // crenox:ignore
 STRIPE_KEY="sk_live_example"
 ```
 
+```sql
+-- crenox:ignore
+SELECT 'sk_live_example' AS sample_key;
+```
+
 ```html
 <!-- crenox:ignore -->
 <secret>sk-ant-api03-documented-example</secret>
@@ -343,35 +370,38 @@ STRIPE_KEY="sk_live_example"
 
 A same-line annotation suppresses only that line. A comment-line annotation suppresses the immediately following line.
 
+> [!NOTE]
+> `#nosec` and `nolint` inside `//`, `#`, or `/* ... */` comments (outside string literals) are also honored for non-`CRITICAL` findings. `CRITICAL` Tier 1 secrets require an explicit `crenox:ignore` annotation or an `allowlist_patterns` entry.
+
 ---
 
 ## Signature Coverage
 
 <details>
-<summary>View all builtin signatures</summary>
+<summary>View all 138 built-in signatures (137 unique IDs) + BIP-39 mnemonic</summary>
 
 | Category | Signatures |
 |----------|-----------|
 | **AI & ML Platforms** | OpenAI (`sk-`, `sk-proj-`), DeepSeek (`sk-`), Anthropic (`sk-ant-`), OpenRouter (`sk-or-v1-`), Cohere (`co_`), Together AI (`tog_`), Mistral AI (`mis_`), Groq (`gsk_`), Replicate (`r8_`), Resend (`re_`), Perplexity (`pplx-`), Fireworks AI (`fw_`), LangSmith (`lsv2_`), HuggingFace (`hf_`) |
-| **Cloud Databases & Services** | Alibaba Cloud AccessKey ID (`LTAI`), Azure Storage Account Key, Doppler (`dp.st.`, `dp.pt.`, `dp.sa.`), Supabase (`sb_publishable_`, `sb_secret_`), Turso (`fn_`), Tailscale (`tskey-auth-`, `tskey-api-`), Clerk (`clerk_`), Neon (`npg_`), PlanetScale (`pscale_pw_`, `pscale_tkn_`), Terraform Cloud (`atlasv1`) |
-| **DevSecOps & Analytics** | Grafana Cloud Token (`glc_`), Infracost API Key (`ico-`), Datadog (`ddp_`), PostHog (`phx_`, `phs_`, `pha_`), Linear (`lin_api_`), Sentry (`sntry_`), SonarQube (`squ_`), Snyk (`snyk_`), Pulumi (`pul-`), Databricks (`dapi`), Svix Webhook (`whsec_`) |
-| **Social & Messaging** | Telegram Bot API Token (`bot<id>:<hash>`), Discord Webhook (`https://discord.com/api/webhooks/`), Slack Bot (`xoxb-`), User (`xoxp-`), Workspace (`xoxa-`), Webhook (`https://hooks.slack.com/services/`) |
-| **GitHub** | Classic PAT (`ghp_`), OAuth (`gho_`), User-to-Server (`ghu_`), App Installation (`ghs_` - classic & JWT), Refresh (`ghr_`), Fine-grained PAT (`github_pat_`), Environment tokens (`GITHUB_TOKEN`, `_GITHUB_TOKEN`) |
+| **Cloud Databases & Services** | Alibaba Cloud AccessKey ID (`LTAI`), Azure Storage Account Key (`AccountKey=`), Doppler (`dp.st.`, `dp.pt.`, `dp.sa.`), Supabase (`sb_publishable_`, `sb_secret_`), Turso (`fn_`), Tailscale (`tskey-auth-`, `tskey-api-`), Clerk (`clerk_`), Neon (`npg_`), PlanetScale (`pscale_pw_`), Terraform Cloud (`atlasv1.`) |
+| **DevSecOps & Analytics** | Grafana Cloud Token (`glc_`), Infracost API Key (`ico_`), Datadog (`ddp_`), PostHog (`phx_`, `phs_`, `pha_`), Linear (`lin_api_`), Sentry (`sntry_`), SonarQube (`squ_`), Snyk (`snyk_`), Pulumi (`pul-`), Databricks (`dapi`), Svix Webhook (`whsec_`) |
+| **Social & Messaging** | Telegram Bot API Token (`bot<id>:<hash>`), Discord Webhook (`https://discord.com/api/webhooks/`), Slack Bot (`xoxb-`), User (`xoxp-`), Workspace (`xoxa-`), Refresh (`xoxr-`), Webhook (`https://hooks.slack.com/services/`) |
+| **GitHub** | Classic PAT (`ghp_`), OAuth (`gho_`), User-to-Server (`ghu_`), App Installation (`ghs_` - classic & JWT), Refresh (`ghr_`), Fine-grained PAT (`github_pat_`), Client ID (`Iv1.`), Environment tokens (`GITHUB_TOKEN`, `_GITHUB_TOKEN`) |
 | **Heroku** | API Key (`HEROKU_API_KEY`), OAuth Token (`heroku_oauth_token`) |
 | **GitLab** | Personal Access Token (`glpat-`), Pipeline Trigger (`glptt-`), Runner Registration (`GR1348941`), Runner Token (`glrt-`) |
 | **Postman** | API Key (`PMAK-`) |
 | **AWS** | Access Key ID (`AKIA`), MFA Device (`ABIA`), STS Temporary Key (`ASIA`), AppSync (`da2-`), Secret Access Key variable assignments (`aws_secret`, `aws_key`) |
 | **Google Cloud** | Service Account JSON (`"type": "service_account"`), API Key (`AIzaSy`), OAuth Client ID (`.apps.googleusercontent.com`), OAuth Client Secret (`GOCSPX-`) |
-| **Stripe** | Live Secret (`sk_live_`), Live Restricted (`rk_live_`), Test Secret (`sk_test_`) |
+| **Stripe & Square** | Stripe Live Secret (`sk_live_`), Stripe Live Restricted (`rk_live_`), Stripe Test Secret (`sk_test_`), Square Access Token (`sq0atp-`) |
 | **Twilio & SendGrid** | Account SID (`AC`), Auth Token (`SK`), SendGrid (`SG.`), Mailgun (`key-`) |
-| **npm & PyPI** | npm Automation token (`npm_`), Auth Token (`_authToken=`, `_auth=`), PyPI Upload Token (`pypi-`) |
+| **npm & PyPI** | npm Automation token (`npm_`), Auth Token (`_authToken`, `_auth`), PyPI Upload Token (`pypi-`) |
 | **JWT** | JSON Web Token (`eyJ`, strict 3-part dot-separated regex) |
 | **Private Keys & Certs** | Age Secret Keys (`AGE-SECRET-KEY-1`), RSA, EC, OpenSSH, PKCS#8, PGP, DSA — all `-----BEGIN ... PRIVATE KEY-----` variants, PuTTY Private Keys (`PuTTY-User-Key-File-`) |
 | **Databases & DSNs** | PostgreSQL (`postgresql://`, `postgres://`), MySQL (`mysql://`), MongoDB SRV (`mongodb+srv://`), MongoDB (`mongodb://`), Redis (`redis://`), RabbitMQ (`amqp://`, `amqps://`) |
 | **Basic Auth** | HTTPS (`https://user:pass@`), HTTP (`http://user:pass@`) |
-| **Vault & DigitalOcean** | HashiCorp Vault Service (`hvs.`), Batch (`hvb.`), DigitalOcean (`dop_v1_`), Vercel (`vercel_`), Cloudflare (`cloudflare-api-token`), HuggingFace (`hf_`), Shopify (`shpat_`, `shpca_`, `shppa_`) |
-| **Generic & Frameworks** | `password=`, `secret=`, `api_key=`, `token=`, `auth=`, `SECRET_KEY =`, Rails `secret_key_base`, WordPress keys (`AUTH_KEY`, `SECURE_AUTH_KEY`, etc.), Python Descriptor Filters (`ConfigAttribute[...]`) |
-| **Crypto Wallets** | BIP-39 mnemonic (12/15/18/21/24 words, validated against 2048-word dictionary) |
+| **Vault, Cloud & Commerce** | HashiCorp Vault Service (`hvs.`), Batch (`hvb.`), DigitalOcean (`dop_v1_`), Vercel (`vercel_`), Cloudflare (`CF_`), Shopify (`shpat_`, `shpca_`, `shppa_`), WooCommerce REST (`ck_`, `cs_`) |
+| **Generic & Frameworks** | `password`, `pass`, `pwd`, `_pass`, `_pwd`, `secret`, `api_key`, `token`, `auth`, `Bearer ` (`bearer-token`), Django `SECRET_KEY =`, Rails `secret_key_base` (`secret_key_base`, `secret_key_base:`), WordPress keys & salts (`AUTH_KEY`, `SECURE_AUTH_KEY`, `LOGGED_IN_KEY`, `NONCE_KEY`, `AUTH_SALT`, `SECURE_AUTH_SALT`, `LOGGED_IN_SALT`, `NONCE_SALT`) |
+| **Crypto Wallets** | BIP-39 mnemonic (`bip39-mnemonic` — 12/15/18/21/24 words, validated against 2048-word dictionary) |
 
 Custom signatures can be added in `.crenox.yaml` and are compiled into the same automaton at startup — no performance overhead.
 
@@ -445,7 +475,7 @@ curl -fsSL https://crenoxhq.github.io/crenox/install.sh | bash
 
 > **Security & Reliability:**
 > - **Truncation Protection:** Wrapped inside a syntax block to prevent partial execution if the network connection drops.
-> - **Integrity Verification:** Automatically checks SHA-256 cryptographic checksums against signed release metadata before execution.
+> - **Integrity Verification:** Fail-closed verification of SHA-256 cryptographic checksums against release checksum files (`checksums.txt` or `.sha256`) before execution (bypass only with explicit `--skip-verify` or `CRENOX_SKIP_VERIFY=1`).
 > - **Zero Root Requirement:** Automatically falls back to `$HOME/.local/bin` without failure if `sudo` is unavailable.
 > - **Termux / Android Support:** Automatically detects Termux environments and deploys directly to `$PREFIX/bin`.
 > - **Interactive `/dev/tty`:** Supports interactive hook selection even when piped from `curl`.
@@ -463,7 +493,7 @@ curl -fsSL https://crenoxhq.github.io/crenox/install.sh | bash -s -- --global
 curl -fsSL https://crenoxhq.github.io/crenox/install.sh | bash -s -- --no-hook
 
 # Pin to a specific version or custom directory:
-curl -fsSL https://crenoxhq.github.io/crenox/install.sh | bash -s -- --version=v2.1.11 --dir=/usr/local/bin
+curl -fsSL https://crenoxhq.github.io/crenox/install.sh | bash -s -- --version=v2.2.0 --dir=/usr/local/bin
 ```
 
 ### Go Toolchain
@@ -496,7 +526,7 @@ crenox version
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/crenoxhq/crenox
-    rev: v2.1.11 # Replace with the latest release version
+    rev: v2.2.0 # Replace with the latest release version
     hooks:
       - id: crenox
 ```
@@ -505,9 +535,9 @@ repos:
 
 ```yaml
 - name: Run Crenox Secret Scanner
-  uses: crenoxhq/crenox@latest
+  uses: crenoxhq/crenox@v2
   with:
-    args: "."
+    args: "-r ."
 ```
 
 ### Build from Source
@@ -561,7 +591,10 @@ Crenox searches for `.crenox.yaml` in this order:
 3. `.crenox.yaml` in the current working directory
 4. `~/.crenox.yaml` in the home directory
 
-With no config file, built-in defaults apply. The file is merged on top of defaults, so omitted fields keep their default values.
+With no config file, built-in defaults apply. Omitted scalar fields keep their default values.
+
+> [!IMPORTANT]
+> **List replacement behavior:** Specifying `exclude_paths` or `exclude_extensions` in `.crenox.yaml` **replaces** the built-in default list for that field rather than appending to it. If you customize either list, include the default entries you still want to keep.
 
 <details>
 <summary>Full configuration reference</summary>
@@ -577,7 +610,8 @@ entropy_threshold: 4.5
 # Default: 20
 min_secret_length: 20
 
-# Maximum file size to scan. Files exceeding this are skipped.
+# Maximum file size to scan. Files exceeding this are skipped
+# (logged in `crenox run`; skipped silently in `crenox scan`).
 # Default: 10485760 (10 MB)
 max_file_size_bytes: 10485760
 
@@ -585,8 +619,13 @@ max_file_size_bytes: 10485760
 # Default: false
 scan_binary_files: false
 
+# Whether to scan test, fixture, and sample-env files normally skipped.
+# Note: documentation files (.md, .rst, docs/) are already scanned by default.
+# Default: false
+include_tests: false
+
 # Glob patterns (relative to repo root) to skip entirely.
-# Default list below:
+# Specifying this field replaces the built-in default list below:
 exclude_paths:
   - "vendor/**"
   - "node_modules/**"
@@ -616,9 +655,11 @@ exclude_paths:
   - "**/*.ziphash"
   - "**/.env.example"
   - "**/.env.sample"
+  - "**/.env.template"
+  - "**/.example.env"
 
 # File extensions to skip (case-insensitive).
-# Default includes images, fonts, audio, video, archives, binaries, office documents.
+# Specifying this field replaces the built-in default list below:
 exclude_extensions:
   - ".png"
   - ".jpg"
@@ -662,13 +703,14 @@ exclude_extensions:
   - ".vcf"
   - ".ics"
   - ".cache"
+  - ".ziphash"
   - ".pb.go"
   - ".gen.go"
   - ".g.go"
   - ".map"
 
 # Allowlist: findings whose token matches are silently ignored.
-# Supports exact strings and filepath.Match glob patterns.
+# Supports exact strings, filepath.Match globs, and '*' matching across '/'.
 allowlist_patterns:
   - "AKIAIOSFODNN7EXAMPLE"
   - "sk_test_*"
@@ -687,8 +729,9 @@ fail_fast: false
 verbose: false
 
 # Custom signatures compiled into the Aho-Corasick automaton alongside builtins.
-# Regular expressions are safely validated during initialization (malformed regexes are skipped with a warning).
-# Severity must be one of: CRITICAL, HIGH, MEDIUM, LOW  (defaults to HIGH if omitted).
+# Regular expressions are compiled and validated at config load time; invalid regexes,
+# empty prefixes, non-ASCII prefixes, duplicate IDs, or invalid severities fail fast.
+# Severity must be one of: CRITICAL, HIGH, MEDIUM, LOW (defaults to HIGH if omitted).
 custom_signatures:
   - id: "internal-api-key"
     description: "Proprietary internal service credential"
@@ -736,11 +779,14 @@ crenox scan --history .
 # JSON output — written to stdout for piping
 crenox scan -f json -r ./src | jq '.findings[] | select(.severity == "CRITICAL")'
 
-# SARIF output saved directly to file (keeps pretty terminal logs)
-crenox scan -f sarif -o crenox.sarif .
+# JSON output — written to stdout for piping
+crenox scan -f json -r ./src | jq '.findings[] | select(.severity == "CRITICAL")'
+
+# SARIF output saved directly to file (keeps pretty terminal logs on stderr)
+crenox scan -r -f sarif -o crenox.sarif .
 
 # GitLab Secret Detection SAST report
-crenox scan -f gitlab-sast -o gl-secret-detection-report.json .
+crenox scan -r -f gitlab-sast -o gl-secret-detection-report.json .
 ```
 
 > In both ad-hoc directory mode and full Git history mode, scans are processed concurrently using `max(runtime.NumCPU(), 4)` worker pools.
@@ -750,14 +796,14 @@ crenox scan -f gitlab-sast -o gl-secret-detection-report.json .
 ### CI Integration
 
 #### GitHub Actions (Official Reusable Action)
-The easiest way to integrate Crenox into your GitHub Actions workflow is by using our official reusable action. It handles Go installation, compilation cache, and scanning automatically:
+The easiest way to integrate Crenox into your GitHub Actions workflow is by using our official reusable action. It handles Go installation and scanning automatically:
 
 ```yaml
 - name: Run Crenox Git Secrets Scanner
   uses: crenoxhq/crenox@v2
   with:
-    version: 'latest' # Optional: specific version to use (e.g. 'v2.x.x')
-    args: '.'         # Optional: arguments to pass (e.g. "." or "--history .")
+    version: 'latest' # Optional: specific version to use (e.g. 'v2.2.0')
+    args: '-r .'      # Optional: arguments to pass (default: '-r .'; or '--history .')
     sarif: 'true'     # Optional: set to 'true' to export findings as a SARIF report
 ```
 
@@ -779,11 +825,11 @@ To upload the results to GitHub Advanced Security (Code Scanning Alerts), config
 ```yaml
 crenox-secret-detection:
   stage: test
-  image: golang:1.22
+  image: golang:1.23
   before_script:
     - go install github.com/crenoxhq/crenox/v2/cmd/crenox@latest
   script:
-    - crenox scan -f gitlab-sast -o gl-secret-detection-report.json .
+    - crenox scan -r -f gitlab-sast -o gl-secret-detection-report.json .
   artifacts:
     reports:
       secret_detection: gl-secret-detection-report.json
@@ -794,7 +840,7 @@ crenox-secret-detection:
 <details>
 <summary>crenox run — pre-commit hook entry point</summary>
 
-Scans staged changes only. Invoked automatically by the Git hook. Enforces strict positional argument validation (`cobra.NoArgs`).
+Scans staged changes only. Invoked automatically by the Git hook. All output formats (`pretty`, `plain`, `json`, `sarif`, `gitlab-sast`) write to `stderr` so Git hook stdout is never disturbed. Enforces strict positional argument validation (`cobra.NoArgs`).
 
 **Zero-Tolerance Blocking Policy:** Any detected finding, regardless of severity (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`), blocks the commit with exit code `1`.
 
@@ -805,6 +851,7 @@ Scans staged changes only. Invoked automatically by the Git hook. Enforces stric
 | `-c, --config` | auto-detected | Path to `.crenox.yaml` |
 | `-f, --format` | `pretty` | `pretty` `json` `plain` `sarif` `gitlab-sast` |
 | `--fail-fast` | false | Stop after the first finding |
+| `--include-tests` | false | Scan test and fixture files normally skipped |
 | `-v, --verbose` | false | Debug output to stderr |
 
 </details>
@@ -812,16 +859,17 @@ Scans staged changes only. Invoked automatically by the Git hook. Enforces stric
 <details>
 <summary>crenox scan [path...] — ad-hoc scanner</summary>
 
-Scans targeted files, directories, or historical Git commit logs. Enforces fail-closed scan integrity: if any file is unreadable or a history process fails, scanning halts with an incomplete scan report and exit code `1`.
+Scans targeted files, directories, or historical Git commit logs. Human-readable formats (`pretty`, `plain`) write to `stderr`; machine-readable formats (`json`, `sarif`, `gitlab-sast`) write to `stdout` unless `-o` is used (in which case the report is written to the file and `pretty` progress/findings are written to `stderr`). Enforces fail-closed scan integrity: if any file is unreadable or a history process fails, scanning halts with an incomplete scan report and exit code `1`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-c, --config` | auto-detected | Path to `.crenox.yaml` |
 | `-f, --format` | `pretty` | `pretty` `json` `plain` `sarif` `gitlab-sast` |
-| `-o, --output` | | Write report directly to file, preserving pretty stdout logs |
+| `-o, --output` | | Write report directly to file, keeping pretty progress on stderr |
 | `-r, --recursive` | false | Walk subdirectories |
 | `--history` | false | Scan entire Git commit history |
 | `--fail-fast` | false | Stop after the first finding |
+| `--include-tests` | false | Scan test and fixture files normally skipped |
 | `-v, --verbose` | false | Debug output to stderr |
 
 </details>
@@ -829,7 +877,7 @@ Scans targeted files, directories, or historical Git commit logs. Enforces fail-
 <details>
 <summary>crenox install — hook installer</summary>
 
-Installs the Crenox pre-commit hook into `.git/hooks/pre-commit` or globally. Enforces strict positional argument validation (`cobra.NoArgs`).
+Installs the Crenox pre-commit hook into the repository's resolved hooks path (supporting standard `.git/hooks/pre-commit`, worktrees, and submodules) or globally. Enforces strict positional argument validation (`cobra.NoArgs`).
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -855,6 +903,25 @@ A background check runs on each invocation, querying the API at most once per 24
 
 </details>
 
+<details>
+<summary>crenox uninstall — full removal</summary>
+
+Removes Crenox from your system cleanly (`cobra.NoArgs`):
+
+1. Unsets global `git config --global core.hooksPath` if it is managed by Crenox (leaves third-party hook managers untouched).
+2. Removes the `crenox` binary from `PATH` (or prints the appropriate package manager command if installed via `pkg`, `dpkg`/`apt`, `Homebrew`, `pacman`, or `rpm`).
+3. Removes `~/.config/crenox`.
+4. Removes the local repository `pre-commit` hook if it was generated by Crenox.
+
+</details>
+
+<details>
+<summary>crenox version — version metadata</summary>
+
+Prints the Crenox version tag, short commit SHA, build timestamp, and maintainer link (`crenox version` or `crenox --version`).
+
+</details>
+
 ---
 
 ## Output Reference
@@ -864,7 +931,7 @@ A background check runs on each invocation, querying the API at most once per 24
 **Clean (exit 0):**
 
 ```
-  CRENOX CLEAN  --  4 file(s) scanned in 3.2ms
+  CRENOX CLEAN  —  4 file(s) scanned in 3.2ms
 ```
 
 **Blocked by Finding (exit 1):**
@@ -873,32 +940,35 @@ A background check runs on each invocation, querying the API at most once per 24
    CRITICAL   cmd/main.go:12
                [PATTERN] GitHub Personal Access Token (classic)
                Token:  ghp_AB****************************cdef
-               -> token := "ghp_AB...cdef"
+               → token := "ghp_AB****************************cdef"
 
    HIGH       config/settings.go:8
                [ENTROPY] High-entropy BASE64 string (entropy=6.23)
-               Token:  wJalrX****************************EY
-               -> AWS_SECRET = "wJalrX...EY"
+               Token:  wJalrX******************************tnEY
+               Entropy: 6.2300 bits/symbol
+               → AWS_SECRET = "wJalrX******************************tnEY"
 
----------------------------------------------------------------------
-  Files scanned : 4  |  Elapsed : 5.1ms
-  CRITICAL:1   HIGH:1   MEDIUM:0   LOW:0
----------------------------------------------------------------------
-  COMMIT BLOCKED -- remove the secrets above and try again.
+────────────────────────────────────────────────────────────────────
+  CRENOX SCAN COMPLETE
+  Files scanned : 4
+  Elapsed       : 5.1ms
+  Findings      :  CRITICAL:1   HIGH:1   MEDIUM:0   LOW:0
+────────────────────────────────────────────────────────────────────
+
+  COMMIT BLOCKED — remove the secrets above and try again.
+    Hint: If this is a false positive, append '// crenox:ignore' to the preceding line or at the end of the line.
 ```
 
 **Incomplete Scan / Fail-Closed (exit 1):**
 
 ```
-  CRENOX SCAN INCOMPLETE  --  1 unreadable file(s) encountered
+  SCAN INCOMPLETE — 1 file(s) failed to be read or processed:
+      • secret.key: open secret.key: permission denied
 
-  Unreadable files:
-    - secret.key (open secret.key: permission denied)
-
-  COMMIT BLOCKED -- resolve filesystem/Git errors and try again.
+  Commit blocked because the scan was incomplete (fail-closed security policy).
 ```
 
-**JSON Schema (`-f json` — written to stdout):**
+**JSON Schema (`crenox scan -f json` — written to stdout):**
 
 ```json
 {
@@ -915,8 +985,8 @@ A background check runs on each invocation, querying the API at most once per 24
       "signature_id": "github-pat-classic",
       "description": "GitHub Personal Access Token (classic)",
       "token": "ghp_AB****************************cdef",
-      "entropy": 5.23,
-      "line_snippet": "token := \"ghp_AB...cdef\""
+      "entropy": 4.92,
+      "line_snippet": "token := \"ghp_AB****************************cdef\""
     }
   ]
 }
@@ -940,9 +1010,9 @@ When an unreadable file or pipeline failure triggers fail-closed protection, `-f
 }
 ```
 
-**SARIF (`-f sarif` — written to stdout):** OASIS SARIF 2.1.0 JSON format, compatible with GitHub Advanced Security Code Scanning.
+**SARIF (`crenox scan -f sarif` — written to stdout):** OASIS SARIF 2.1.0 JSON format, compatible with GitHub Advanced Security Code Scanning.
 
-**GitLab SAST (`-f gitlab-sast` — written to stdout):** GitLab Secret Detection SAST report schema (v15.0.0), compatible with GitLab CI/CD Security tab.
+**GitLab SAST (`crenox scan -f gitlab-sast` — written to stdout):** GitLab Secret Detection SAST report schema (v15.0.0), compatible with GitLab CI/CD Security tab.
 
 ---
 
@@ -952,28 +1022,28 @@ Tier 3 automatically eliminates the vast majority of false positives. For persis
 
 | Method | When to use |
 |--------|------------|
-| `crenox:ignore` comment | One-off suppression for a specific line |
+| `crenox:ignore` comment | One-off suppression for a specific line (`//`, `#`, `/*`, `<!--`, `--`, `;`, `%`) |
+| `#nosec` / `nolint` comment | Suppresses non-`CRITICAL` findings inside `//`, `#`, or `/* ... */` comments |
 | Safe variable name (`dummy_`, `fake_`, `mock_`) | Test or documentation values that look like secrets |
-| **Automatic Mock Value Filter** | Automatically ignores generic token rules if values contain mock/fake/test/dummy |
-| **Key File Entropy Bypass** | Skips raw line-by-line entropy checks on key extensions (`.pem`, `.key`, `.rsa`, `.crt`, `.pub`) |
-| **Function Call Protection** | Automatically filters out code function calls and methods containing parentheses |
+| **Automatic Mock Value Filter** | Automatically ignores generic/entropy rules if values contain mock/fake/test/dummy |
+| **Entropy File Exclusions** | Skips raw Tier 2 entropy checks on `.pem`, `.rsa`, `.crt`, `.pub`, `.lock`, `.sum`, `.md`, `.html`, `.xml`, build files (Tier 1 pattern matching still runs; `.key` files are still scanned) |
+| **Function Call Protection** | Automatically filters out unquoted code function calls and methods containing parentheses |
 | **Source RHS Quote Enforcement** | Automatically skips unquoted RHS tokens (variables, struct types, function calls) in source code files |
-| **Rust/C++ Generic Type Filter** | Tokens containing `<` or `>` (e.g. `Option<u64>`, `Vec<T>`) are never reported as secrets |
+| **Rust/C++ Generic Type Filter** | Unquoted tokens containing `<` or `>` (e.g. `Option<u64>`, `Vec<T>`) are never reported as secrets |
 | **Lowercase Identifier Filter** | Tokens composed entirely of lowercase letters and underscores (e.g. `pass_summaries`) are rejected by generic rules |
-| **Git Commit SHA Filter** | 20-char and 40-char pure hex tokens are rejected by the `high-entropy-hex` rule to eliminate dependency pinning hashes |
-| **Container Digest Filter** | Docker and OCI container image digests (`sha256:[a-f0-9]{64}`) are automatically suppressed |
+| **Git Commit SHA Filter** | 20-char and 40-char pure hex tokens are rejected by `high-entropy-hex`; 40/64-char hex with hash/commit/sha/digest context are suppressed |
+| **Container Digest Filter** | Docker and OCI container image digests (`sha256:[a-f0-9]{64}`) and `@<token>` refs are automatically suppressed |
 | **SVG Vector Path Filter** | High-entropy SVG path coordinates (`d="M..."`) are automatically recognized and ignored |
-| **Example Env Template Filter** | Sample configurations (`.env.example`, `.env.sample`) are excluded from scanning by default |
+| **Example Env Template Filter** | Sample configurations (`.env.example`, `.env.sample`, `.env.template`, `.example.env`) are excluded from scanning by default |
 | **Bun Lockfile Filter** | Bun lockfiles (`bun.lock`, `bun.lockb`) are automatically excluded from scans by default alongside npm, yarn, and pnpm lockfiles |
-| **Pytest & Test Framework Filter** | Python test naming conventions (`test_*.py`, `*_test.py`, `conftest.py`, `test-*`) are automatically recognized as test paths |
+| **Pytest & Test Framework Filter** | Python/Ruby/JS/Go test naming conventions (`test_*.py`, `*_test.py`, `*_test.rb`, `conftest.py`, `test-*`, `*_test.go`, `*.test.*`, `*.spec.*`) are automatically recognized as test paths |
 | **Tier 1 Pattern Precedence** | Lines matched by specific Tier 1 pattern rules automatically suppress duplicate Tier 2 Shannon entropy alerts |
 | **Temporary Variable Filter** | Variables prefixed with `temp_` or `tmp_` are treated as safe runtime placeholders |
 | **YAML Key Name Filter** | Key names without values (e.g. `api-key:`) are detected and discarded before being reported |
-| **Seed Directory Suppression** | Files inside `seed/` or `seeds/` directories are treated as safe test data automatically |
 | `allowlist_patterns` in config | Known safe tokens used repeatedly across the codebase |
-| Move to test file path | Values in `tests/`, `testdata/`, `*_test.go`, `.md` are suppressed automatically |
+| Move to test file path | Values in `tests/`, `testdata/`, `*_test.go`, etc. are suppressed by default (use `--include-tests` to scan them); `.md` and `docs/` are always scanned |
 | `${ENV_VAR}` reference syntax | Replaced at runtime — not a hardcoded secret |
-| `exclude_paths` in config | Entire directories that should never be scanned |
+| `exclude_paths` in config | Entire directories that should never be scanned (replaces defaults when set) |
 | Raise `entropy_threshold` | Codebase has many long high-entropy non-secret identifiers |
 
 ```yaml

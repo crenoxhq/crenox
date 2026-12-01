@@ -229,6 +229,55 @@ func TestAnalyze_SinglePass_MixedLine(t *testing.T) {
 	}
 }
 
+func TestEntropy_URLSafeBase64_And_DoubleSlash(t *testing.T) {
+	// URL-safe Base64 alphabet includes '-' and '_'.
+	urlSafeAlphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-="
+	if !entropy.IsBase64Like(urlSafeAlphabet) {
+		t.Error("expected IsBase64Like=true for URL-safe Base64 alphabet")
+	}
+
+	urlSafeToken := "Yvk9-NXQ_JLzR3cW1mEqsTGb-HuaOf_idw8KvM2nX"
+	hits := entropy.Analyze([]byte(`TOKEN="`+urlSafeToken+`"`), 3.5, 20)
+	foundURLSafe := false
+	for _, h := range hits {
+		if h.Kind == "base64" && h.Token == urlSafeToken {
+			foundURLSafe = true
+			break
+		}
+	}
+	if !foundURLSafe {
+		t.Errorf("expected entropy hit for URL-safe base64 token %q, got %+v", urlSafeToken, hits)
+	}
+
+	// Standard Base64 token containing '//' inside the token must NOT be treated as a URL/comment.
+	slashB64 := "Yvk9pNXQJLz//cW1mEqsTGbHuaOfidw8KvM2nXpQr"
+	hitsSlash := entropy.Analyze([]byte(`KEY="`+slashB64+`"`), 3.5, 20)
+	foundSlash := false
+	for _, h := range hitsSlash {
+		if h.Kind == "base64" && h.Token == slashB64 {
+			foundSlash = true
+			break
+		}
+	}
+	if !foundSlash {
+		t.Errorf("expected entropy hit for base64 token containing '//' (%q), got %+v", slashB64, hitsSlash)
+	}
+
+	// Assignment with a trailing '// comment' must still be analyzed.
+	hitsTrailing := entropy.Analyze([]byte(`secret = "aBcDeFgHiJkLmNoPqRsTuVwX" // prod`), 4.5, 20)
+	if len(hitsTrailing) == 0 {
+		t.Errorf("expected entropy hit on line with trailing '// prod' comment")
+	}
+
+	// Pure '//' comment line and 'https://' URL line should still be skipped.
+	if got := entropy.Analyze([]byte(`// aBcDeFgHiJkLmNoPqRsTuVwX12345678`), 3.5, 20); len(got) != 0 {
+		t.Errorf("expected 0 hits on leading '//' comment line, got %+v", got)
+	}
+	if got := entropy.Analyze([]byte(`url = "https://example.com/Yvk9pNXQJLzR3cW1mEqsTGbHuaOfidw8"`), 3.5, 20); len(got) != 0 {
+		t.Errorf("expected 0 hits on URL line, got %+v", got)
+	}
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Benchmarks
 // ──────────────────────────────────────────────────────────────────────────────

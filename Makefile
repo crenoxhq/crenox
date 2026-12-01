@@ -16,7 +16,7 @@ LDFLAGS := -s -w \
 	-X $(MODULE)/pkg/version.Commit=$(COMMIT) \
 	-X $(MODULE)/pkg/version.Date=$(DATE)
 
-.PHONY: all build cross test bench cover lint install clean help
+.PHONY: all build build-full cross test bench cover lint install hook hook-global clean help
 
 all: build
 
@@ -27,12 +27,10 @@ build:
 	@CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY) $(CMD_PATH)
 	@echo "Built: $(DIST_DIR)/$(BINARY)"
 
-## build-full: Build crenox with the private web dashboard enabled
+## build-full: Community Edition note (dashboard is Pro-only; builds CLI binary)
 build-full:
-	@echo "Building $(BINARY) $(VERSION) [+dashboard]..."
-	@mkdir -p $(DIST_DIR)
-	@CGO_ENABLED=0 go build -trimpath -tags dashboard -ldflags "$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-full $(CMD_PATH)
-	@echo "Built: $(DIST_DIR)/$(BINARY)-full"
+	@echo "Note: The web dashboard is not included in the open-source Community Edition; building standard CLI binary..."
+	@$(MAKE) build
 
 ## cross: Cross-compile for all release targets
 cross:

@@ -25,6 +25,10 @@ func TestIsNewer(t *testing.T) {
 		{"v1.1", "v1.0", true},
 		{"", "v1.0.0", false},
 		{"v2.0.0", "dev", false}, // dev builds don't show update prompts
+		{"v1.2.3+build1", "v1.2.3+build2", false},
+		{"v1.2.3", "v1.2.3+20250101", false},
+		{"v1.2.4+meta", "v1.2.3+meta", true},
+		{"v2.0.5+meta", "v2.0.5-beta+meta", true},
 	}
 
 	for _, tc := range cases {

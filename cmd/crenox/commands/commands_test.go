@@ -50,7 +50,7 @@ func TestNewScanCmd(t *testing.T) {
 	}
 
 	// Verify flags are registered
-	flags := []string{"config", "format", "recursive", "verbose", "history", "output", "fail-fast"}
+	flags := []string{"config", "format", "recursive", "verbose", "history", "output", "fail-fast", "include-tests"}
 	for _, f := range flags {
 		if flag := cmd.Flag(f); flag == nil {
 			t.Errorf("expected flag %q to be defined", f)
@@ -66,7 +66,7 @@ func TestNewRunCmd(t *testing.T) {
 	}
 
 	// Verify flags are registered
-	flags := []string{"config", "format", "verbose", "fail-fast"}
+	flags := []string{"config", "format", "verbose", "fail-fast", "include-tests"}
 	for _, f := range flags {
 		if flag := cmd.Flag(f); flag == nil {
 			t.Errorf("expected flag %q to be defined", f)
@@ -385,6 +385,13 @@ func TestCommands_RejectUnexpectedArguments(t *testing.T) {
 	if err := updateCmd.Execute(); err == nil {
 		t.Errorf("expected NewUpdateCmd to reject unexpected arguments, got nil")
 	}
+
+	// 4. Uninstall command rejects unexpected arguments
+	uninstallCmd := NewUninstallCmd()
+	uninstallCmd.SetArgs([]string{"unexpected-arg"})
+	if err := uninstallCmd.Execute(); err == nil {
+		t.Errorf("expected NewUninstallCmd to reject unexpected arguments, got nil")
+	}
 }
 
 func TestUpdateCmd_Hex64Regex(t *testing.T) {
@@ -400,10 +407,10 @@ func TestUpdateCmd_Hex64Regex(t *testing.T) {
 	}
 
 	invalidHashes := []string{
-		"",                                                                    // empty
-		"e3b0c442",                                                            // too short
+		"",         // empty
+		"e3b0c442", // too short
 		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855aa", // too long (66 chars)
-		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85g", // non-hex char 'g'
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85g",   // non-hex char 'g'
 		"not-a-hash",
 	}
 	for _, h := range invalidHashes {
@@ -666,6 +673,10 @@ func TestUpdate_MissingChecksum_AbortsAndCleansUp(t *testing.T) {
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Errorf("expected temp file %s to be deleted after abort, but it exists", tmpPath)
 	}
+	leftover, _ := filepath.Glob(filepath.Join(targetDir, ".crenox-tmp-*"))
+	if len(leftover) > 0 {
+		t.Errorf("expected no .crenox-tmp-* files left after abort, found: %v", leftover)
+	}
 }
 
 func TestUpdate_MalformedChecksum_AbortsAndCleansUp(t *testing.T) {
@@ -698,6 +709,10 @@ func TestUpdate_MalformedChecksum_AbortsAndCleansUp(t *testing.T) {
 	tmpPath := targetPath + ".tmp"
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Errorf("expected temp file %s to be deleted after abort, but it exists", tmpPath)
+	}
+	leftover, _ := filepath.Glob(filepath.Join(targetDir, ".crenox-tmp-*"))
+	if len(leftover) > 0 {
+		t.Errorf("expected no .crenox-tmp-* files left after abort, found: %v", leftover)
 	}
 }
 
@@ -732,6 +747,10 @@ func TestUpdate_MismatchedChecksum_AbortsAndCleansUp(t *testing.T) {
 	tmpPath := targetPath + ".tmp"
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Errorf("expected temp file %s to be deleted after abort, but it exists", tmpPath)
+	}
+	leftover, _ := filepath.Glob(filepath.Join(targetDir, ".crenox-tmp-*"))
+	if len(leftover) > 0 {
+		t.Errorf("expected no .crenox-tmp-* files left after abort, found: %v", leftover)
 	}
 }
 
@@ -972,4 +991,358 @@ func TestRunCmd_FailClosedOnDiffOrShowFailure(t *testing.T) {
 	}
 }
 
+func TestInstall_ShellSingleQuote_And_Worktree(t *testing.T) {
+	quoted := shellSingleQuote(`/tmp/it's $(evil) "bin"/crenox`)
+	if quoted != `'/tmp/it'\''s $(evil) "bin"/crenox'` {
+		t.Errorf("unexpected shellSingleQuote result: %s", quoted)
+	}
 
+	// Verify git worktree installation works via rev-parse --git-path hooks
+	repoDir := t.TempDir()
+	runGit := func(dir string, args ...string) {
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit(repoDir, "init", "-b", "main")
+	runGit(repoDir, "config", "user.email", "test@example.com")
+	runGit(repoDir, "config", "user.name", "Test")
+	runGit(repoDir, "config", "core.hooksPath", "")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hi\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repoDir, "add", "README.md")
+	runGit(repoDir, "commit", "-m", "init")
+
+	worktreeDir := filepath.Join(t.TempDir(), "wt")
+	runGit(repoDir, "worktree", "add", worktreeDir, "-b", "wt-branch")
+
+	if err := installLocal(worktreeDir, false); err != nil {
+		t.Fatalf("installLocal on worktree failed: %v", err)
+	}
+	hooksDir, err := resolveGitHooksDir(worktreeDir)
+	if err != nil {
+		t.Fatalf("resolveGitHooksDir on worktree failed: %v", err)
+	}
+	hookBytes, err := os.ReadFile(filepath.Join(hooksDir, "pre-commit"))
+	if err != nil {
+		t.Fatalf("expected pre-commit hook at %s: %v", hooksDir, err)
+	}
+	if !strings.Contains(string(hookBytes), "CRENOX_BIN='") {
+		t.Errorf("expected single-quoted CRENOX_BIN in hook script, got:\n%s", string(hookBytes))
+	}
+}
+
+func TestUpdate_MatchReleaseAsset(t *testing.T) {
+	assets := []releaseAsset{
+		{Name: "crenox_linux_arm64.deb", BrowserDownloadURL: "https://example.com/deb"},
+		{Name: "crenox_linux_arm64.rpm", BrowserDownloadURL: "https://example.com/rpm"},
+		{Name: "crenox_linux_arm64.apk", BrowserDownloadURL: "https://example.com/apk"},
+		{Name: "crenox-linux-arm64.sig", BrowserDownloadURL: "https://example.com/sig"},
+		{Name: "crenox-linux-arm64.pem", BrowserDownloadURL: "https://example.com/pem"},
+		{Name: "checksums.txt", BrowserDownloadURL: "https://example.com/checksums"},
+		{Name: "crenox-linux-arm64", BrowserDownloadURL: "https://example.com/linux-arm64"},
+		{Name: "crenox-linux-arm64.sha256", BrowserDownloadURL: "https://example.com/linux-arm64.sha256"},
+		{Name: "crenox-linux-armv7", BrowserDownloadURL: "https://example.com/linux-armv7"},
+		{Name: "crenox-linux-x86_64", BrowserDownloadURL: "https://example.com/linux-x86_64"},
+		{Name: "crenox-linux-i386", BrowserDownloadURL: "https://example.com/linux-i386"},
+	}
+
+	dl, _, sha := matchReleaseAsset(assets, "linux", "arm")
+	if dl != "https://example.com/linux-armv7" {
+		t.Errorf("linux/arm matched wrong asset: %q", dl)
+	}
+	if sha != "" {
+		t.Errorf("expected no sha for armv7, got %q", sha)
+	}
+
+	dl, _, sha = matchReleaseAsset(assets, "linux", "arm64")
+	if dl != "https://example.com/linux-arm64" || sha != "https://example.com/linux-arm64.sha256" {
+		t.Errorf("linux/arm64 matched wrong asset: %q, sha=%q", dl, sha)
+	}
+
+	dl, _, _ = matchReleaseAsset(assets, "linux", "386")
+	if dl != "https://example.com/linux-i386" {
+		t.Errorf("linux/386 matched wrong asset: %q", dl)
+	}
+
+	dl, _, _ = matchReleaseAsset(assets, "linux", "amd64")
+	if dl != "https://example.com/linux-x86_64" {
+		t.Errorf("linux/amd64 matched wrong asset: %q", dl)
+	}
+}
+
+func TestFastRelPath_And_ParseGitDiffPath(t *testing.T) {
+	if got := fastRelPath("/tmp/dist", "/tmp/dist"); got != "." {
+		t.Errorf("fastRelPath equal root = %q; want '.'", got)
+	}
+	if got := fastRelPath("/tmp/foo", "/tmp/foobar/a.go"); !strings.HasPrefix(got, "..") {
+		t.Errorf("fastRelPath sibling prefix = %q; expected relative path starting with '..'", got)
+	}
+	if got := fastRelPath("/tmp/foo", "/tmp/foo/bar/a.go"); got != filepath.Join("bar", "a.go") {
+		t.Errorf("fastRelPath child = %q; want bar/a.go", got)
+	}
+
+	if got := parseGitDiffPath([]byte(`"a/\342\234\223 \"test\".txt"`)); got != `✓ "test".txt` {
+		t.Errorf("parseGitDiffPath quoted = %q; want %q", got, `✓ "test".txt`)
+	}
+	if got := parseGitDiffPath([]byte(`v/secret.go`)); got != `v/secret.go` {
+		t.Errorf("parseGitDiffPath noprefix = %q; want v/secret.go", got)
+	}
+	if got := parseGitDiffPath([]byte(`w/secret.go`)); got != `secret.go` {
+		t.Errorf("parseGitDiffPath w/ = %q; want secret.go", got)
+	}
+	if got := parseGitDiffPath([]byte(`/dev/null`)); got != "" {
+		t.Errorf("parseGitDiffPath /dev/null = %q; want empty", got)
+	}
+}
+
+func TestScanCmd_RootNamedDist_And_SingleAndMultiRootPaths_And_IncludeTests(t *testing.T) {
+	baseDir := t.TempDir()
+
+	// 1. Directory literally named "dist" must NOT be excluded when passed as scan root!
+	distRoot := filepath.Join(baseDir, "dist")
+	if err := os.MkdirAll(distRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(distRoot, "app.go"), []byte("package main\nvar k = \"AKIAIOSFODNN7EXAMPLE\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldExit := exitFunc
+	exitCode := 0
+	exitFunc = func(code int) { exitCode = code }
+	defer func() { exitFunc = oldExit }()
+
+	outFile := filepath.Join(baseDir, "dist-report.json")
+	if err := runAdHocScan([]string{distRoot}, "", "json", true, false, false, outFile, false); err != nil {
+		t.Fatalf("runAdHocScan on distRoot failed: %v", err)
+	}
+	if exitCode != 1 {
+		t.Errorf("expected exitCode 1 for secret in distRoot, got %d", exitCode)
+	}
+
+	// 2. Single-file scan preserves user-relative directory path instead of stripping to basename.
+	subDir := filepath.Join(baseDir, "nested", "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	singleFile := filepath.Join(subDir, "cfg.go")
+	if err := os.WriteFile(singleFile, []byte("package pkg\nvar k = \"AKIAIOSFODNN7EXAMPLE\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(baseDir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(origWd)
+
+	exitCode = 0
+	singleReport := filepath.Join(baseDir, "single.json")
+	if err := runAdHocScan([]string{filepath.Join("nested", "pkg", "cfg.go")}, "", "json", false, false, false, singleReport, false); err != nil {
+		t.Fatalf("single file scan failed: %v", err)
+	}
+	singleBytes, _ := os.ReadFile(singleReport)
+	if !strings.Contains(string(singleBytes), filepath.ToSlash(filepath.Join("nested", "pkg", "cfg.go"))) &&
+		!strings.Contains(string(singleBytes), filepath.Join("nested", "pkg", "cfg.go")) {
+		t.Errorf("expected full relative path nested/pkg/cfg.go in report, got:\n%s", string(singleBytes))
+	}
+
+	// 3. Multi-root directory scan distinguishes identically named files in dir1 vs dir2.
+	dir1 := filepath.Join(baseDir, "dir1")
+	dir2 := filepath.Join(baseDir, "dir2")
+	_ = os.MkdirAll(dir1, 0o755)
+	_ = os.MkdirAll(dir2, 0o755)
+	_ = os.WriteFile(filepath.Join(dir1, "same.go"), []byte("package a\nvar k = \"AKIAIOSFODNN7EXAMPLE\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir2, "same.go"), []byte("package b\nvar k = \"AKIAIOSFODNN7EXAMPLB\"\n"), 0o644)
+
+	multiReport := filepath.Join(baseDir, "multi.json")
+	if err := runAdHocScan([]string{dir1, dir2}, "", "json", true, false, false, multiReport, false); err != nil {
+		t.Fatalf("multi-root scan failed: %v", err)
+	}
+	multiBytes, _ := os.ReadFile(multiReport)
+	if !strings.Contains(string(multiBytes), "dir1") || !strings.Contains(string(multiBytes), "dir2") {
+		t.Errorf("expected dir1 and dir2 prefixes in multi-root report, got:\n%s", string(multiBytes))
+	}
+
+	// 4. --include-tests=false skips *_test.go (scanned_files=0), --include-tests=true scans it.
+	testOnlyDir := filepath.Join(baseDir, "testonly")
+	_ = os.MkdirAll(testOnlyDir, 0o755)
+	_ = os.WriteFile(filepath.Join(testOnlyDir, "auth_test.go"), []byte("package auth\nvar testKey = \"AKIAIOSFODNN7EXAMPLE\"\n"), 0o644)
+
+	exitCode = 0
+	noTestsReport := filepath.Join(baseDir, "notests.json")
+	if err := runAdHocScanWithOptions([]string{testOnlyDir}, "", "json", true, false, false, noTestsReport, false, false); err != nil {
+		t.Fatalf("scan without include-tests failed: %v", err)
+	}
+	if exitCode != 0 {
+		t.Errorf("expected exitCode 0 when test file skipped, got %d", exitCode)
+	}
+	var noTestsParsed map[string]any
+	noTestsBytes, _ := os.ReadFile(noTestsReport)
+	if err := json.Unmarshal(noTestsBytes, &noTestsParsed); err != nil {
+		t.Fatalf("parse noTestsReport: %v", err)
+	}
+	if noTestsParsed["scanned_files"] != float64(0) {
+		t.Errorf("expected scanned_files=0 when test file skipped, got %v", noTestsParsed["scanned_files"])
+	}
+
+	exitCode = 0
+	withTestsReport := filepath.Join(baseDir, "withtests.json")
+	if err := runAdHocScanWithOptions([]string{testOnlyDir}, "", "json", true, false, false, withTestsReport, false, true); err != nil {
+		t.Fatalf("scan with include-tests failed: %v", err)
+	}
+	if exitCode != 1 {
+		t.Errorf("expected exitCode 1 when test file scanned with --include-tests, got %d", exitCode)
+	}
+}
+
+func TestScanCmd_History_PlusPlusLine_Subdir_And_FailFastNoSIGPIPE(t *testing.T) {
+	tmpDir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = tmpDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("config", "core.hooksPath", "")
+
+	subDir := filepath.Join(tmpDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Line starts with "++" so diff line is "+++AKIAIOSFODNN7EXAMPLE"
+	f1 := filepath.Join(subDir, "notes.txt")
+	if err := os.WriteFile(f1, []byte("++AKIAIOSFODNN7EXAMPLE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "sub/notes.txt")
+	runGit("commit", "-m", "add plusplus line")
+
+	// Regular file must be rejected cleanly in --history mode.
+	if err := runAdHocScan([]string{f1}, "", "json", false, false, true, "", false); err == nil {
+		t.Errorf("expected error when running --history on a regular file")
+	}
+
+	oldExit := exitFunc
+	exitCode := 0
+	exitFunc = func(code int) { exitCode = code }
+	defer func() { exitFunc = oldExit }()
+
+	// Running --history on subDir must succeed via rev-parse --git-dir and catch the ++ line.
+	reportPath := filepath.Join(tmpDir, "history.json")
+	if err := runAdHocScan([]string{subDir}, "", "json", false, false, true, reportPath, true); err != nil {
+		t.Fatalf("runAdHocScan --history --fail-fast failed: %v", err)
+	}
+	if exitCode != 1 {
+		t.Errorf("expected exitCode 1, got %d", exitCode)
+	}
+
+	reportBytes, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report map[string]any
+	if err := json.Unmarshal(reportBytes, &report); err != nil {
+		t.Fatalf("unmarshal history report: %v\nraw:\n%s", err, string(reportBytes))
+	}
+	if report["status"] != "blocked" {
+		t.Errorf("expected status 'blocked' (not 'scan_error' from SIGPIPE), got %v\nraw:\n%s", report["status"], string(reportBytes))
+	}
+}
+
+func TestRunCmd_FromSubdir_And_IncludeTests(t *testing.T) {
+	tmpDir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = tmpDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("config", "core.hooksPath", "")
+
+	subDir := filepath.Join(tmpDir, "sub")
+	_ = os.MkdirAll(subDir, 0o755)
+	_ = os.WriteFile(filepath.Join(tmpDir, "root_secret.py"), []byte("k = \"AKIAIOSFODNN7EXAMPLE\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmpDir, "auth_test.go"), []byte("package auth\nvar k = \"AKIAIOSFODNN7EXAMPLB\"\n"), 0o644)
+	runGit("add", "root_secret.py", "auth_test.go")
+
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(subDir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(origWd)
+
+	oldExit := exitFunc
+	exitCode := 0
+	exitFunc = func(code int) { exitCode = code }
+	defer func() { exitFunc = oldExit }()
+
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	err = runScanWithOptions("", "json", false, false, false)
+	w.Close()
+	os.Stderr = oldStderr
+
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	if err != nil {
+		t.Fatalf("runScanWithOptions failed: %v", err)
+	}
+	if exitCode != 1 {
+		t.Errorf("expected exitCode 1, got %d", exitCode)
+	}
+
+	var rep map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+		t.Fatalf("parse run JSON: %v\nraw:\n%s", err, buf.String())
+	}
+	if rep["status"] != "blocked" {
+		t.Errorf("expected status 'blocked', got %v", rep["status"])
+	}
+	if rep["scanned_files"] != float64(1) {
+		t.Errorf("expected scanned_files=1 (root_secret.py scanned, auth_test.go skipped), got %v", rep["scanned_files"])
+	}
+}

@@ -3,7 +3,9 @@ package commands
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -17,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/crenoxhq/crenox/v2/internal/config"
+	crenoxcontext "github.com/crenoxhq/crenox/v2/internal/context"
 	"github.com/crenoxhq/crenox/v2/internal/reporter"
 	"github.com/crenoxhq/crenox/v2/internal/scanner"
 	"github.com/crenoxhq/crenox/v2/internal/trie"
@@ -27,13 +30,14 @@ import (
 // of arbitrary files or directories outside of the git hook workflow.
 func NewScanCmd() *cobra.Command {
 	var (
-		configPath string
-		format     string
-		recursive  bool
-		verbose    bool
-		history    bool
-		outputPath string
-		failFast   bool
+		configPath   string
+		format       string
+		recursive    bool
+		verbose      bool
+		history      bool
+		outputPath   string
+		failFast     bool
+		includeTests bool
 	)
 
 	cmd := &cobra.Command{
@@ -79,7 +83,7 @@ Examples:
 			if !history && len(args) == 0 {
 				return fmt.Errorf("requires at least 1 arg(s), only received 0")
 			}
-			return runAdHocScan(args, configPath, format, recursive, verbose, history, outputPath, failFast)
+			return runAdHocScanWithOptions(args, configPath, format, recursive, verbose, history, outputPath, failFast, includeTests)
 		},
 	}
 
@@ -90,16 +94,22 @@ Examples:
 	cmd.Flags().BoolVar(&history, "history", false, "deep scan entire Git commit log history")
 	cmd.Flags().StringVarP(&outputPath, "output", "o", "", "write scan report directly to file")
 	cmd.Flags().BoolVar(&failFast, "fail-fast", false, "stop scanning after first finding")
+	cmd.Flags().BoolVar(&includeTests, "include-tests", false, "scan test, fixture, and documentation files normally skipped")
 
 	return cmd
 }
 
 func runAdHocScan(paths []string, configPath, format string, recursive, verbose, history bool, outputPath string, failFast bool) error {
+	return runAdHocScanWithOptions(paths, configPath, format, recursive, verbose, history, outputPath, failFast, false)
+}
+
+func runAdHocScanWithOptions(paths []string, configPath, format string, recursive, verbose, history bool, outputPath string, failFast, includeTests bool) error {
 	parsedFormat, err := reporter.ValidateFormat(format)
 	if err != nil {
 		return err
 	}
 
+	historyTargetDir := "."
 	if !history {
 		for _, p := range paths {
 			if _, err := os.Stat(p); err != nil {
@@ -107,15 +117,11 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 			}
 		}
 	} else {
-		targetDir := "."
 		if len(paths) > 0 {
-			targetDir = paths[0]
+			historyTargetDir = paths[0]
 		}
-		if _, err := os.Stat(targetDir); err != nil {
-			return fmt.Errorf("the path %q does not exist or is inaccessible", targetDir)
-		}
-		if _, err := os.Stat(filepath.Join(targetDir, ".git")); os.IsNotExist(err) {
-			return fmt.Errorf("%q is not a git repository (no .git directory found)", targetDir)
+		if err := verifyGitRepo(historyTargetDir); err != nil {
+			return err
 		}
 	}
 
@@ -132,6 +138,9 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 	if verbose {
 		cfg.Verbose = true
 	}
+	if includeTests {
+		cfg.IncludeTests = true
+	}
 
 	var fileReporter *reporter.Reporter
 	var file *os.File
@@ -146,11 +155,11 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 		parsedFormat = reporter.FormatPretty
 	}
 
-	// JSON is machine-readable output — write to stdout so it can be piped/redirected.
-	// Human-readable formats (pretty, plain) go to stderr so progress messages
-	// and findings are visible even when stdout is redirected.
+	// Machine-readable formats (JSON, SARIF, GitLab SAST) write to stdout so they
+	// can be piped/redirected. Human-readable formats (pretty, plain) go to stderr
+	// so progress messages and findings are visible even when stdout is redirected.
 	outStream := os.Stderr
-	if parsedFormat == reporter.FormatJSON || parsedFormat == reporter.FormatSARIF {
+	if parsedFormat == reporter.FormatJSON || parsedFormat == reporter.FormatSARIF || parsedFormat == reporter.FormatGitLabSAST {
 		outStream = os.Stdout
 	}
 	rep := reporter.New(outStream, parsedFormat)
@@ -163,6 +172,7 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 		DisableTrie:       cfg.DisableTiers.Trie,
 		DisableEntropy:    cfg.DisableTiers.Entropy,
 		DisableContext:    cfg.DisableTiers.Context,
+		IncludeTests:      cfg.IncludeTests,
 		AllowlistPatterns: cfg.AllowlistPatterns,
 	}
 	sec := scanner.New(automaton, scanOpts)
@@ -174,18 +184,13 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 	seenTokens := make(map[string]struct{})
 
 	if history {
-		targetDir := "."
-		if len(paths) > 0 {
-			targetDir = paths[0]
-		}
-		if _, err := os.Stat(filepath.Join(targetDir, ".git")); os.IsNotExist(err) {
-			return fmt.Errorf("%q is not a git repository (no .git directory found)", targetDir)
-		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
 		// --full-history prevents Git from pruning merge histories.
 		// -m expands merge commits so secrets committed during merges are caught.
-		cmd := exec.Command("git", "log", "--all", "--full-history", "-p", "-m", "--no-color", "--no-ext-diff")
-		cmd.Dir = targetDir
+		cmd := exec.CommandContext(ctx, "git", "log", "--all", "--full-history", "-p", "-m", "--no-color", "--no-ext-diff")
+		cmd.Dir = historyTargetDir
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return fmt.Errorf("git log pipe: %w", err)
@@ -263,6 +268,7 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 		var inHunk bool
 		var hunkNewLine int
 		var chunkLineNums []int
+		abortedFailFast := false
 
 		processFileChunk := func() {
 			defer func() {
@@ -296,6 +302,13 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 				currentChunk = currentChunk[:0]
 				return
 			}
+			if !cfg.IncludeTests && crenoxcontext.IsTestFilePath(currentFile) {
+				mu.Lock()
+				rep.PrintSkipped(displayPath, "test/fixture file")
+				mu.Unlock()
+				currentChunk = currentChunk[:0]
+				return
+			}
 			if int64(len(currentChunk)) > cfg.MaxFileSizeBytes {
 				currentChunk = currentChunk[:0]
 				return
@@ -318,6 +331,15 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 				commitMsgChunk = commitMsgChunk[:0]
 				return
 			}
+			if cfg.FailFast {
+				mu.Lock()
+				hasFindings := len(allFindings) > 0
+				mu.Unlock()
+				if hasFindings {
+					commitMsgChunk = commitMsgChunk[:0]
+					return
+				}
+			}
 			displayPath := currentCommit + ":commit-message"
 			contentCopy := make([]byte, len(commitMsgChunk))
 			copy(contentCopy, commitMsgChunk)
@@ -331,6 +353,8 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 				hasFindings := len(allFindings) > 0
 				mu.Unlock()
 				if hasFindings {
+					abortedFailFast = true
+					cancel()
 					break
 				}
 			}
@@ -372,22 +396,8 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 				continue
 			}
 
-			if bytes.HasPrefix(line, []byte("+++ ")) {
-				target := bytes.TrimSpace(line[4:])
-				// Unquote path if quoted by git
-				if len(target) >= 2 && target[0] == '"' && target[len(target)-1] == '"' {
-					target = target[1 : len(target)-1]
-				}
-				if bytes.Equal(target, []byte("/dev/null")) {
-					currentFile = ""
-					continue
-				}
-				// Handle standard b/ prefix or custom git mnemonic prefixes (b/, w/, i/)
-				if len(target) >= 2 && target[1] == '/' {
-					currentFile = string(target[2:])
-				} else {
-					currentFile = string(target)
-				}
+			if !inHunk && bytes.HasPrefix(line, []byte("+++ ")) {
+				currentFile = parseGitDiffPath(line[4:])
 				continue
 			}
 
@@ -409,7 +419,7 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 				continue
 			}
 
-			if inHunk && len(line) > 0 && line[0] == '+' && !bytes.HasPrefix(line, []byte("+++")) {
+			if inHunk && len(line) > 0 && line[0] == '+' {
 				if !chunkTooLarge {
 					if int64(len(currentChunk)+len(line)-1) > cfg.MaxFileSizeBytes {
 						chunkTooLarge = true
@@ -426,20 +436,26 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 			}
 		}
 
+		if err := bufScanner.Err(); err != nil && !abortedFailFast {
+			failedMu.Lock()
+			failedFiles = append(failedFiles, reporter.FailedFile{Path: "git log --history", Err: err})
+			failedMu.Unlock()
+		}
+
 		stdout.Close()
 		processFileChunk()
 		processCommitMsg()
 		close(jobs)
 		wg.Wait()
-		if err := cmd.Wait(); err != nil {
+		if err := cmd.Wait(); err != nil && !abortedFailFast {
 			failedMu.Lock()
 			failedFiles = append(failedFiles, reporter.FailedFile{Path: "git log --history", Err: err})
 			failedMu.Unlock()
 		}
 	} else {
 		type scanJob struct {
-			filePath string
-			scanRoot string
+			filePath    string
+			displayPath string
 		}
 
 		var wg sync.WaitGroup
@@ -469,12 +485,18 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 							continue
 						}
 					}
-					displayPath := fastRelPath(job.scanRoot, filePath)
+					displayPath := job.displayPath
 
 					if scanner.HasExcludedExtension(displayPath, cfg.ExcludeExtensions) {
 						continue
 					}
 					if scanner.MatchesExcludePath(displayPath, cfg.ExcludePaths) {
+						continue
+					}
+					if !cfg.IncludeTests && crenoxcontext.IsTestFilePath(displayPath) {
+						mu.Lock()
+						rep.PrintSkipped(displayPath, "test/fixture file")
+						mu.Unlock()
 						continue
 					}
 
@@ -506,20 +528,39 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 					}
 
 					var head [8192]byte
-					n, _ := file.Read(head[:])
+					n, err := file.Read(head[:])
+					if err != nil && err != io.EOF {
+						file.Close()
+						failedMu.Lock()
+						failedFiles = append(failedFiles, reporter.FailedFile{Path: displayPath, Err: err})
+						failedMu.Unlock()
+						continue
+					}
 					if !cfg.ScanBinaryFiles && scanner.IsBinary(head[:n]) {
 						file.Close()
 						continue
 					}
 
-					_, _ = file.Seek(0, 0)
+					if _, err := file.Seek(0, 0); err != nil {
+						file.Close()
+						failedMu.Lock()
+						failedFiles = append(failedFiles, reporter.FailedFile{Path: displayPath, Err: err})
+						failedMu.Unlock()
+						continue
+					}
 
 					mu.Lock()
 					scannedCount++
 					mu.Unlock()
 
-					findings := sec.ScanReader(displayPath, file)
+					findings, err := sec.ScanReaderErr(displayPath, file)
 					file.Close()
+					if err != nil {
+						failedMu.Lock()
+						failedFiles = append(failedFiles, reporter.FailedFile{Path: displayPath, Err: err})
+						failedMu.Unlock()
+						continue
+					}
 					if len(findings) > 0 {
 						mu.Lock()
 						for _, f := range findings {
@@ -539,6 +580,27 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 		// Excluded directories are pruned early during the WalkDir to avoid unnecessary system calls.
 		go func() {
 			defer close(jobs)
+			cwd, cwdErr := os.Getwd()
+			multiRoot := len(paths) > 1
+
+			dirDisplayPrefix := func(absP string) string {
+				if cwdErr == nil {
+					if rel, err := filepath.Rel(cwd, absP); err == nil && !strings.HasPrefix(rel, "..") && rel != "." {
+						return rel
+					}
+				}
+				return filepath.Base(absP)
+			}
+
+			singleFileDisplayPath := func(rawPath, absP string) string {
+				if cwdErr == nil {
+					if rel, err := filepath.Rel(cwd, absP); err == nil && !strings.HasPrefix(rel, "..") {
+						return rel
+					}
+				}
+				return filepath.Clean(rawPath)
+			}
+
 			for _, p := range paths {
 				info, err := os.Stat(p)
 				if err != nil {
@@ -549,6 +611,10 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 					absP = p
 				}
 				if info.IsDir() {
+					prefix := ""
+					if multiRoot {
+						prefix = dirDisplayPrefix(absP)
+					}
 					if recursive {
 						_ = filepath.WalkDir(absP, func(path string, d fs.DirEntry, err error) error {
 							if err != nil {
@@ -557,12 +623,15 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 								failedMu.Unlock()
 								return nil
 							}
+							if path == absP {
+								return nil
+							}
+							rel := fastRelPath(absP, path)
 							if d.IsDir() {
 								name := d.Name()
 								if name == ".git" {
 									return fs.SkipDir
 								}
-								rel := fastRelPath(absP, path)
 								if rel != "." && rel != "" {
 									if scanner.MatchesExcludePath(rel, cfg.ExcludePaths) {
 										return fs.SkipDir
@@ -570,7 +639,11 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 								}
 								return nil
 							}
-							jobs <- scanJob{filePath: path, scanRoot: absP}
+							disp := rel
+							if multiRoot {
+								disp = filepath.Join(prefix, rel)
+							}
+							jobs <- scanJob{filePath: path, displayPath: disp}
 							return nil
 						})
 					} else {
@@ -582,12 +655,16 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 						}
 						for _, e := range entries {
 							if !e.IsDir() {
-								jobs <- scanJob{filePath: filepath.Join(absP, e.Name()), scanRoot: absP}
+								disp := e.Name()
+								if multiRoot {
+									disp = filepath.Join(prefix, e.Name())
+								}
+								jobs <- scanJob{filePath: filepath.Join(absP, e.Name()), displayPath: disp}
 							}
 						}
 					}
 				} else {
-					jobs <- scanJob{filePath: absP, scanRoot: filepath.Dir(absP)}
+					jobs <- scanJob{filePath: absP, displayPath: singleFileDisplayPath(p, absP)}
 				}
 			}
 		}()
@@ -651,12 +728,58 @@ func runAdHocScan(paths []string, configPath, format string, recursive, verbose,
 
 var exitFunc = os.Exit
 
-func fastRelPath(root, path string) string {
-	if len(path) > len(root) {
-		rel := path[len(root):]
-		if len(rel) > 0 && (rel[0] == '/' || rel[0] == '\\') {
-			return rel[1:]
+func verifyGitRepo(targetDir string) error {
+	info, err := os.Stat(targetDir)
+	if err != nil {
+		return fmt.Errorf("the path %q does not exist or is inaccessible", targetDir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%q is not a git repository (not a directory)", targetDir)
+	}
+	if err := exec.Command("git", "-C", targetDir, "rev-parse", "--git-dir").Run(); err != nil {
+		return fmt.Errorf("%q is not a git repository", targetDir)
+	}
+	return nil
+}
+
+// parseGitDiffPath unquotes git C-escaped diff paths (e.g. "a/\342\234\223.txt")
+// and strips standard 1-char git prefixes (a/, b/, w/, i/, c/, o/).
+func parseGitDiffPath(raw []byte) string {
+	target := string(bytes.TrimSpace(raw))
+	if len(target) >= 2 && target[0] == '"' && target[len(target)-1] == '"' {
+		if unquoted, err := strconv.Unquote(target); err == nil {
+			target = unquoted
+		} else {
+			target = target[1 : len(target)-1]
 		}
+	}
+	if target == "/dev/null" {
+		return ""
+	}
+	if len(target) >= 2 && target[1] == '/' {
+		switch target[0] {
+		case 'a', 'b', 'w', 'i', 'c', 'o':
+			target = target[2:]
+		}
+	}
+	return target
+}
+
+func fastRelPath(root, path string) string {
+	cleanRoot := filepath.Clean(root)
+	cleanPath := filepath.Clean(path)
+	if cleanPath == cleanRoot {
+		return "."
+	}
+	if cleanRoot == string(filepath.Separator) {
+		if strings.HasPrefix(cleanPath, cleanRoot) {
+			return cleanPath[len(cleanRoot):]
+		}
+	} else if len(cleanPath) > len(cleanRoot) && strings.HasPrefix(cleanPath, cleanRoot) &&
+		(cleanPath[len(cleanRoot)] == filepath.Separator || cleanPath[len(cleanRoot)] == '/') {
+		return cleanPath[len(cleanRoot)+1:]
+	}
+	if rel, err := filepath.Rel(cleanRoot, cleanPath); err == nil {
 		return rel
 	}
 	return path

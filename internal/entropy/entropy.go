@@ -269,35 +269,49 @@ func Analyze(content []byte, threshold float64, minLen int) []EntropyHit {
 	return hits
 }
 
+// isJavaConstant returns true for dotted Java/Go package constants (e.g. com.foo.Bar)
+// or single-case identifier constants (ALL_CAPS_CONST, lowercase_ident).
+// Mixed-case alphabetic tokens without dots are NOT dropped here so that random
+// 20+ mixed-case alpha secrets can be evaluated by scanner/context CamelCase logic.
 func isJavaConstant(tok []byte) bool {
+	hasDot := false
+	hasUpper := false
+	hasLower := false
 	for _, b := range tok {
-		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '_') {
+		if b >= 'a' && b <= 'z' {
+			hasLower = true
+		} else if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+		} else if b == '.' {
+			hasDot = true
+		} else if b != '_' {
 			return false
 		}
 	}
-	return true
+	if hasDot {
+		return true
+	}
+	return !(hasUpper && hasLower)
 }
 
-// containsURL returns true when the line looks like it's a URL string
-// (starts with http, https, or //www) so we can skip entropy scoring entirely.
+// containsURL returns true when the line contains a URL scheme ("://") or
+// starts with "//" (after optional leading whitespace), without falsely
+// triggering on "//" inside Base64 tokens or trailing code comments.
 func containsURL(line []byte) bool {
-	for i := 0; i < len(line); i++ {
-		if line[i] == 'h' {
-			if i+7 <= len(line) && line[i+1] == 't' && line[i+2] == 't' && line[i+3] == 'p' && line[i+4] == ':' && line[i+5] == '/' && line[i+6] == '/' {
-				return true
-			}
-			if i+8 <= len(line) && line[i+1] == 't' && line[i+2] == 't' && line[i+3] == 'p' && line[i+4] == 's' && line[i+5] == ':' && line[i+6] == '/' && line[i+7] == '/' {
-				return true
-			}
-		}
-		if line[i] == '/' && i+1 < len(line) && line[i+1] == '/' {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i+1 < len(line) && line[i] == '/' && line[i+1] == '/' {
+		return true
+	}
+	for j := 0; j+2 < len(line); j++ {
+		if line[j] == ':' && line[j+1] == '/' && line[j+2] == '/' {
 			return true
 		}
 	}
 	return false
 }
-
-
 
 // isAllSameChar returns true if every character in s is identical.  Such
 // strings (e.g. "AAAAAAAAAA") have zero entropy and are safe to skip.

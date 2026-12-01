@@ -125,9 +125,24 @@ func TestClassify_SafeUUID(t *testing.T) {
 
 func TestClassify_SafeReadme(t *testing.T) {
 	d := crenoxcontext.Classify("README.md", `export GITHUB_TOKEN=ghp_YOURTOKENHERE`, "ghp_YOURTOKENHERE", "")
-	// README.md should match the safe file pattern for .md files.
-	if d == crenoxcontext.Real {
-		t.Errorf("expected suppression for README.md, got Real")
+	// README.md is NOT blanket-excluded; placeholder tokens are suppressed via SafePlaceholder.
+	if d != crenoxcontext.SafePlaceholder {
+		t.Errorf("expected SafePlaceholder for placeholder token in README.md, got %s", d)
+	}
+
+	realCases := []struct {
+		file  string
+		line  string
+		token string
+		sigID string
+	}{
+		{"README.md", `AWS_ACCESS_KEY_ID="AKIAIOSFODNN7EXAMPLE"`, "AKIAIOSFODNN7EXAMPLE", "aws-access-key"},
+		{"docs/setup.md", `stripe_key = "` + "sk_live_" + `51RealKeyExample1234567890abcd"`, "sk_live_" + "51RealKeyExample1234567890abcd", "stripe-live-secret"},
+	}
+	for _, tc := range realCases {
+		if got := crenoxcontext.Classify(tc.file, tc.line, tc.token, tc.sigID); got != crenoxcontext.Real {
+			t.Errorf("expected Real for real secret in %s, got %s", tc.file, got)
+		}
 	}
 }
 
@@ -154,8 +169,11 @@ func TestIsTestFilePath_ProductionFile(t *testing.T) {
 }
 
 func TestIsTestFilePath_MarkdownDoc(t *testing.T) {
-	if !crenoxcontext.IsTestFilePath("docs/setup.md") {
-		t.Error("expected IsTestFilePath=true for .md docs file")
+	if crenoxcontext.IsTestFilePath("docs/setup.md") {
+		t.Error("expected IsTestFilePath=false for docs/setup.md")
+	}
+	if crenoxcontext.IsTestFilePath("README.md") {
+		t.Error("expected IsTestFilePath=false for README.md")
 	}
 }
 
@@ -537,5 +555,41 @@ func TestClassify_AllDigits_EntropySuppression(t *testing.T) {
 				t.Errorf("[%s] expected suppressed=%v, got decision %s", tc.name, tc.suppress, d)
 			}
 		})
+	}
+}
+
+func TestStripCommitPrefix_And_NonTestPaths(t *testing.T) {
+	if got := crenoxcontext.StripCommitPrefix("5906dee:.npmrc"); got != ".npmrc" {
+		t.Errorf("StripCommitPrefix(5906dee:.npmrc) = %q; want .npmrc", got)
+	}
+	if got := crenoxcontext.StripCommitPrefix("0123456789abcdef0123456789abcdef01234567:src/app.go"); got != "src/app.go" {
+		t.Errorf("StripCommitPrefix(40-char hash) = %q; want src/app.go", got)
+	}
+	if got := crenoxcontext.StripCommitPrefix(`C:\Users\alice\tests\a.go`); got != `C:\Users\alice\tests\a.go` {
+		t.Errorf("StripCommitPrefix stripped Windows drive path: %q", got)
+	}
+
+	nonTestPaths := []string{
+		"seed/config.go",
+		"download/creds.env",
+		"mock_secret.env",
+		"testbed/config.go",
+		"notes.rst",
+		"messages.po",
+		"checksums.sum",
+	}
+	for _, p := range nonTestPaths {
+		if crenoxcontext.IsTestFilePath(p) {
+			t.Errorf("expected IsTestFilePath(%q) = false", p)
+		}
+	}
+
+	dDefault := crenoxcontext.ClassifyWithOptions("tests/auth_test.go", `tok := "AKIAIOSFODNN7EXAMPLE"`, "AKIAIOSFODNN7EXAMPLE", "aws-access-key", crenoxcontext.Options{IncludeTests: false})
+	if dDefault != crenoxcontext.SafeTestFile {
+		t.Errorf("expected SafeTestFile when IncludeTests=false, got %s", dDefault)
+	}
+	dInclude := crenoxcontext.ClassifyWithOptions("tests/auth_test.go", `tok := "AKIAIOSFODNN7EXAMPLE"`, "AKIAIOSFODNN7EXAMPLE", "aws-access-key", crenoxcontext.Options{IncludeTests: true})
+	if dInclude != crenoxcontext.Real {
+		t.Errorf("expected Real when IncludeTests=true, got %s", dInclude)
 	}
 }

@@ -12,12 +12,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/fatih/color"
 	"github.com/crenoxhq/crenox/v2/internal/scanner"
 	"github.com/crenoxhq/crenox/v2/pkg/version"
+	"github.com/fatih/color"
 )
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -84,21 +86,61 @@ func Default() *Reporter {
 // Severity colours
 // ──────────────────────────────────────────────────────────────────────────────
 
-var (
-	criticalBadge = color.New(color.BgRed, color.FgWhite, color.Bold)
-	highBadge     = color.New(color.BgHiRed, color.FgBlack, color.Bold)
-	mediumBadge   = color.New(color.BgYellow, color.FgBlack, color.Bold)
-	lowBadge      = color.New(color.BgHiBlack, color.FgWhite, color.Bold)
+type colorPalette struct {
+	criticalBadge *color.Color
+	highBadge     *color.Color
+	mediumBadge   *color.Color
+	lowBadge      *color.Color
 
-	fileColor    = color.New(color.FgHiCyan, color.Bold)
-	lineColor    = color.New(color.FgHiWhite)
-	tokenColor   = color.New(color.FgHiMagenta, color.Bold)
-	tierColor    = color.New(color.FgHiBlue)
-	successColor = color.New(color.FgHiGreen, color.Bold)
-	errorColor   = color.New(color.FgHiRed, color.Bold)
-	dimColor     = color.New(color.FgHiBlack)
-	headerColor  = color.New(color.FgHiWhite, color.Bold)
+	fileColor    *color.Color
+	lineColor    *color.Color
+	tokenColor   *color.Color
+	tierColor    *color.Color
+	successColor *color.Color
+	errorColor   *color.Color
+	dimColor     *color.Color
+	headerColor  *color.Color
+}
+
+func newPalette(disableColor bool) *colorPalette {
+	p := &colorPalette{
+		criticalBadge: color.New(color.BgRed, color.FgWhite, color.Bold),
+		highBadge:     color.New(color.BgHiRed, color.FgBlack, color.Bold),
+		mediumBadge:   color.New(color.BgYellow, color.FgBlack, color.Bold),
+		lowBadge:      color.New(color.BgHiBlack, color.FgWhite, color.Bold),
+
+		fileColor:    color.New(color.FgHiCyan, color.Bold),
+		lineColor:    color.New(color.FgHiWhite),
+		tokenColor:   color.New(color.FgHiMagenta, color.Bold),
+		tierColor:    color.New(color.FgHiBlue),
+		successColor: color.New(color.FgHiGreen, color.Bold),
+		errorColor:   color.New(color.FgHiRed, color.Bold),
+		dimColor:     color.New(color.FgHiBlack),
+		headerColor:  color.New(color.FgHiWhite, color.Bold),
+	}
+	if disableColor {
+		for _, c := range []*color.Color{
+			p.criticalBadge, p.highBadge, p.mediumBadge, p.lowBadge,
+			p.fileColor, p.lineColor, p.tokenColor, p.tierColor,
+			p.successColor, p.errorColor, p.dimColor, p.headerColor,
+		} {
+			c.DisableColor()
+		}
+	}
+	return p
+}
+
+var (
+	prettyPalette = newPalette(false)
+	plainPalette  = newPalette(true)
 )
+
+func (r *Reporter) palette() *colorPalette {
+	if r.format == FormatPlain {
+		return plainPalette
+	}
+	return prettyPalette
+}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Public reporting methods
@@ -163,9 +205,10 @@ func (r *Reporter) PrintClean(elapsed time.Duration, scannedFiles int) {
 		fmt.Fprintf(r.w, "crenox: clean — %d file(s) scanned in %s\n",
 			scannedFiles, elapsed.Round(time.Millisecond))
 	default:
+		pal := r.palette()
 		fmt.Fprintln(r.w)
-		successColor.Fprintf(r.w, "  CRENOX CLEAN")
-		dimColor.Fprintf(r.w, "  —  %d file(s) scanned in %s\n",
+		pal.successColor.Fprintf(r.w, "  CRENOX CLEAN")
+		pal.dimColor.Fprintf(r.w, "  —  %d file(s) scanned in %s\n",
 			scannedFiles, elapsed.Round(time.Microsecond))
 		fmt.Fprintln(r.w)
 	}
@@ -173,8 +216,8 @@ func (r *Reporter) PrintClean(elapsed time.Duration, scannedFiles int) {
 
 // PrintSkipped logs a file that was skipped with a reason.
 func (r *Reporter) PrintSkipped(filePath, reason string) {
-	if r.format == FormatPretty {
-		dimColor.Fprintf(r.w, "  skipping %s (%s)\n", filePath, reason)
+	if r.format == FormatPretty || r.format == FormatPlain {
+		r.palette().dimColor.Fprintf(r.w, "  skipping %s (%s)\n", filePath, reason)
 	}
 }
 
@@ -219,9 +262,7 @@ func (r *Reporter) PrintIncomplete(failedFiles []FailedFile, findings []scanner.
 			FailedFiles:  ff,
 			Findings:     jf,
 		}
-		enc := json.NewEncoder(r.w)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(report)
+		r.writeJSON(report)
 	case FormatSARIF:
 		r.sarifIncomplete(failedFiles, findings)
 	case FormatGitLabSAST:
@@ -237,6 +278,7 @@ func (r *Reporter) PrintIncomplete(failedFiles []FailedFile, findings []scanner.
 		}
 		fmt.Fprintln(r.w, "commit blocked because the scan was incomplete")
 	default:
+		pal := r.palette()
 		if len(findings) > 0 {
 			for _, f := range findings {
 				r.printOneFinding(f)
@@ -244,13 +286,13 @@ func (r *Reporter) PrintIncomplete(failedFiles []FailedFile, findings []scanner.
 			r.prettySummary(findings, elapsed, scannedFiles)
 		}
 		fmt.Fprintln(r.w)
-		errorColor.Fprintf(r.w, "  SCAN INCOMPLETE — %d file(s) failed to be read or processed:\n", len(failedFiles))
+		pal.errorColor.Fprintf(r.w, "  SCAN INCOMPLETE — %d file(s) failed to be read or processed:\n", len(failedFiles))
 		for _, f := range failedFiles {
 			fmt.Fprintf(r.w, "      • %s: ", f.Path)
-			dimColor.Fprintf(r.w, "%v\n", f.Err)
+			pal.dimColor.Fprintf(r.w, "%v\n", f.Err)
 		}
 		fmt.Fprintln(r.w)
-		errorColor.Fprintf(r.w, "  Commit blocked because the scan was incomplete (fail-closed security policy).\n\n")
+		pal.errorColor.Fprintf(r.w, "  Commit blocked because the scan was incomplete (fail-closed security policy).\n\n")
 	}
 }
 
@@ -267,27 +309,29 @@ const crenoxLogo = `
   ╚═════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝`
 
 func (r *Reporter) prettyHeader() {
-	dimColor.Fprintln(r.w, crenoxLogo)
-	dimColor.Fprintf(r.w, "  Pre-Commit Security Hook  %s  %s\n\n",
-		dimColor.Sprint("│"), version.Version)
+	pal := r.palette()
+	pal.dimColor.Fprintln(r.w, crenoxLogo)
+	pal.dimColor.Fprintf(r.w, "  Pre-Commit Security Hook  %s  %s\n\n",
+		pal.dimColor.Sprint("│"), version.Version)
 }
 
 func (r *Reporter) printOneFinding(f scanner.Finding) {
-	badge := severityBadge(f.Severity)
+	pal := r.palette()
+	badge := r.severityBadge(f.Severity)
 
 	fmt.Fprintln(r.w)
 	fmt.Fprintf(r.w, "  %s  ", badge)
-	fileColor.Fprintf(r.w, "%s", f.FilePath)
-	lineColor.Fprintf(r.w, ":%d\n", f.Line)
+	pal.fileColor.Fprintf(r.w, "%s", f.FilePath)
+	pal.lineColor.Fprintf(r.w, ":%d\n", f.Line)
 
 	fmt.Fprintf(r.w, "  %s    ", strings.Repeat(" ", len(f.Severity)+2))
-	dimColor.Fprintf(r.w, "[%s] ", tierColor.Sprint(f.DetectionTier.String()))
+	pal.dimColor.Fprintf(r.w, "[%s] ", pal.tierColor.Sprint(f.DetectionTier.String()))
 	fmt.Fprintf(r.w, "%s\n", f.Description)
 
-	if f.Token != "" && len(f.Token) > 0 {
+	if f.Token != "" {
 		displayToken := maskToken(f.Token)
 		fmt.Fprintf(r.w, "  %s    Token:  ", strings.Repeat(" ", len(f.Severity)+2))
-		tokenColor.Fprintf(r.w, "%s\n", displayToken)
+		pal.tokenColor.Fprintf(r.w, "%s\n", displayToken)
 	}
 
 	if f.DetectionTier == scanner.TierEntropy {
@@ -299,31 +343,60 @@ func (r *Reporter) printOneFinding(f scanner.Finding) {
 	snippet := truncateForDisplay(RedactLineContent(f.LineContent, f.Token), 120)
 	fmt.Fprintf(r.w, "  %s    %s %s\n",
 		strings.Repeat(" ", len(f.Severity)+2),
-		dimColor.Sprint("→"),
-		dimColor.Sprint(snippet))
+		pal.dimColor.Sprint("→"),
+		pal.dimColor.Sprint(snippet))
 }
 
 func (r *Reporter) prettySummary(findings []scanner.Finding, elapsed time.Duration, scanned int) {
+	pal := r.palette()
 	critical, high, medium, low := countBySeverity(findings)
 	fmt.Fprintln(r.w)
 	fmt.Fprintln(r.w, strings.Repeat("─", 68))
-	headerColor.Fprintf(r.w, "  CRENOX SCAN COMPLETE\n")
+	pal.headerColor.Fprintf(r.w, "  CRENOX SCAN COMPLETE\n")
 	fmt.Fprintf(r.w, "  Files scanned : %d\n", scanned)
 	fmt.Fprintf(r.w, "  Elapsed       : %s\n", elapsed.Round(time.Microsecond))
 	fmt.Fprintf(r.w, "  Findings      : ")
-	criticalBadge.Fprintf(r.w, " CRITICAL:%d ", critical)
+	pal.criticalBadge.Fprintf(r.w, " CRITICAL:%d ", critical)
 	fmt.Fprintf(r.w, " ")
-	highBadge.Fprintf(r.w, " HIGH:%d ", high)
+	pal.highBadge.Fprintf(r.w, " HIGH:%d ", high)
 	fmt.Fprintf(r.w, " ")
-	mediumBadge.Fprintf(r.w, " MEDIUM:%d ", medium)
+	pal.mediumBadge.Fprintf(r.w, " MEDIUM:%d ", medium)
 	fmt.Fprintf(r.w, " ")
-	lowBadge.Fprintf(r.w, " LOW:%d ", low)
+	pal.lowBadge.Fprintf(r.w, " LOW:%d ", low)
 	fmt.Fprintln(r.w)
 	fmt.Fprintln(r.w, strings.Repeat("─", 68))
 	fmt.Fprintln(r.w)
 
-	errorColor.Fprintf(r.w, "  COMMIT BLOCKED — remove the secrets above and try again.\n")
-	dimColor.Fprintf(r.w, "    Hint: If this is a false positive, append '// crenox:ignore' to the preceding line or at the end of the line.\n\n")
+	pal.errorColor.Fprintf(r.w, "  COMMIT BLOCKED — remove the secrets above and try again.\n")
+	pal.dimColor.Fprintf(r.w, "    Hint: If this is a false positive, append '// crenox:ignore' to the preceding line or at the end of the line.\n")
+	if os.Getenv("CI") == "" && os.Getenv("CRENOX_NO_TIPS") == "" {
+		if hasHistoricalFindings(findings) {
+			pal.dimColor.Fprintf(r.w, "    Pro Tip: Need automated Git history redaction with restore points & audit logs? → https://crenoxhq.github.io/crenox/pro.html\n")
+		} else if len(findings) >= 3 {
+			pal.dimColor.Fprintf(r.w, "    Pro Tip: Enforce rules across all workstations & block --no-verify with Crenox Pro (30-day pilot) → https://crenoxhq.github.io/crenox/pro.html\n")
+		}
+	}
+	fmt.Fprintln(r.w)
+}
+
+func hasHistoricalFindings(findings []scanner.Finding) bool {
+	for _, f := range findings {
+		colon := strings.IndexByte(f.FilePath, ':')
+		if colon >= 7 && colon <= 40 {
+			isHex := true
+			for i := 0; i < colon; i++ {
+				c := f.FilePath[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					isHex = false
+					break
+				}
+			}
+			if isHex {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Reporter) plainSummary(findings []scanner.Finding, elapsed time.Duration, scanned int) {
@@ -402,9 +475,15 @@ func (r *Reporter) jsonSummary(findings []scanner.Finding, elapsed time.Duration
 		ElapsedMs:    elapsed.Milliseconds(),
 		Findings:     jf,
 	}
+	r.writeJSON(report)
+}
+
+func (r *Reporter) writeJSON(v any) {
 	enc := json.NewEncoder(r.w)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(report)
+	if err := enc.Encode(v); err != nil {
+		fmt.Fprintf(os.Stderr, "crenox: failed to encode report JSON: %v\n", err)
+	}
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -420,12 +499,13 @@ func MaskToken(tok string) string {
 // maskToken partially redacts a token for display, preserving the first 6 and
 // last 4 characters.  Short tokens are fully masked.
 func maskToken(tok string) string {
-	if len(tok) <= 10 {
-		return strings.Repeat("*", len(tok))
+	runes := []rune(tok)
+	if len(runes) <= 10 {
+		return strings.Repeat("*", len(runes))
 	}
 	visible := 6
 	suffix := 4
-	return tok[:visible] + strings.Repeat("*", len(tok)-visible-suffix) + tok[len(tok)-suffix:]
+	return string(runes[:visible]) + strings.Repeat("*", len(runes)-visible-suffix) + string(runes[len(runes)-suffix:])
 }
 
 // RedactLineContent masks occurrences of token within lineContent using maskToken.
@@ -437,26 +517,59 @@ func RedactLineContent(lineContent, token string) string {
 	if strings.Contains(lineContent, token) {
 		return strings.ReplaceAll(lineContent, token, masked)
 	}
-	lowerLine := strings.ToLower(lineContent)
-	lowerToken := strings.ToLower(token)
-	if idx := strings.Index(lowerLine, lowerToken); idx != -1 {
-		return lineContent[:idx] + masked + RedactLineContent(lineContent[idx+len(token):], token)
+
+	tokenLen := utf8.RuneCountInString(token)
+	if tokenLen == 0 {
+		return lineContent
 	}
-	return lineContent
+
+	// Collect rune start byte offsets so slicing never splits a UTF-8 rune
+	// or uses byte indices from a case-folded copy with different UTF-8 length.
+	offsets := make([]int, 0, len(lineContent)+1)
+	for idx := range lineContent {
+		offsets = append(offsets, idx)
+	}
+	offsets = append(offsets, len(lineContent))
+
+	numRunes := len(offsets) - 1
+	if numRunes < tokenLen {
+		return lineContent
+	}
+
+	var b strings.Builder
+	b.Grow(len(lineContent))
+	lastCopy := 0
+	for i := 0; i <= numRunes-tokenLen; {
+		sub := lineContent[offsets[i]:offsets[i+tokenLen]]
+		if strings.EqualFold(sub, token) {
+			b.WriteString(lineContent[lastCopy:offsets[i]])
+			b.WriteString(masked)
+			i += tokenLen
+			lastCopy = offsets[i]
+			continue
+		}
+		i++
+	}
+	if lastCopy == 0 {
+		return lineContent
+	}
+	b.WriteString(lineContent[lastCopy:])
+	return b.String()
 }
 
 // severityBadge returns a coloured badge for the given severity string.
-func severityBadge(severity string) string {
+func (r *Reporter) severityBadge(severity string) string {
+	pal := r.palette()
 	label := fmt.Sprintf(" %-8s ", severity)
 	switch severity {
 	case "CRITICAL":
-		return criticalBadge.Sprint(label)
+		return pal.criticalBadge.Sprint(label)
 	case "HIGH":
-		return highBadge.Sprint(label)
+		return pal.highBadge.Sprint(label)
 	case "MEDIUM":
-		return mediumBadge.Sprint(label)
+		return pal.mediumBadge.Sprint(label)
 	default:
-		return lowBadge.Sprint(label)
+		return pal.lowBadge.Sprint(label)
 	}
 }
 
@@ -477,13 +590,23 @@ func countBySeverity(findings []scanner.Finding) (critical, high, medium, low in
 	return
 }
 
-// truncateForDisplay returns up to maxLen visible bytes from a line.
+// truncateForDisplay returns up to maxLen visible runes from a line.
 func truncateForDisplay(s string, maxLen int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= maxLen {
+	if maxLen <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "…"
+	count := 0
+	for i := range s {
+		if count == maxLen {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
 }
 
 // SARIF output structures
@@ -557,7 +680,7 @@ type sarifReport struct {
 	Runs    []sarifRun `json:"runs"`
 }
 
-func (r *Reporter) sarifSummary(findings []scanner.Finding) {
+func buildSarifRulesAndResults(findings []scanner.Finding) ([]sarifRule, []sarifResult) {
 	seenRules := make(map[string]string)
 	for _, f := range findings {
 		ruleID := f.SignatureID
@@ -576,6 +699,9 @@ func (r *Reporter) sarifSummary(findings []scanner.Finding) {
 			},
 		})
 	}
+	sort.Slice(rules, func(i, j int) bool {
+		return rules[i].ID < rules[j].ID
+	})
 
 	results := make([]sarifResult, 0, len(findings))
 	for _, f := range findings {
@@ -603,6 +729,11 @@ func (r *Reporter) sarifSummary(findings []scanner.Finding) {
 			},
 		})
 	}
+	return rules, results
+}
+
+func (r *Reporter) sarifSummary(findings []scanner.Finding) {
+	rules, results := buildSarifRulesAndResults(findings)
 
 	report := sarifReport{
 		Schema:  "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.5.json",
@@ -627,57 +758,11 @@ func (r *Reporter) sarifSummary(findings []scanner.Finding) {
 		},
 	}
 
-	enc := json.NewEncoder(r.w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(report)
+	r.writeJSON(report)
 }
 
 func (r *Reporter) sarifIncomplete(failedFiles []FailedFile, findings []scanner.Finding) {
-	seenRules := make(map[string]string)
-	for _, f := range findings {
-		ruleID := f.SignatureID
-		if ruleID == "" {
-			ruleID = "generic-secret"
-		}
-		seenRules[ruleID] = f.Description
-	}
-
-	rules := make([]sarifRule, 0, len(seenRules))
-	for rID, rDesc := range seenRules {
-		rules = append(rules, sarifRule{
-			ID: rID,
-			ShortDescription: sarifRuleDescription{
-				Text: rDesc,
-			},
-		})
-	}
-
-	results := make([]sarifResult, 0, len(findings))
-	for _, f := range findings {
-		ruleID := f.SignatureID
-		if ruleID == "" {
-			ruleID = "generic-secret"
-		}
-		results = append(results, sarifResult{
-			RuleID: ruleID,
-			Message: sarifMessage{
-				Text: fmt.Sprintf("Secret detected: %s (Severity: %s)", f.Description, f.Severity),
-			},
-			Locations: []sarifLocation{
-				{
-					PhysicalLocation: sarifPhysicalLocation{
-						ArtifactLocation: sarifArtifactLocation{
-							URI: f.FilePath,
-						},
-						Region: sarifRegion{
-							StartLine:   f.Line,
-							StartColumn: 1,
-						},
-					},
-				},
-			},
-		})
-	}
+	rules, results := buildSarifRulesAndResults(findings)
 
 	notifications := make([]sarifNotification, 0, len(failedFiles))
 	for _, f := range failedFiles {
@@ -717,9 +802,7 @@ func (r *Reporter) sarifIncomplete(failedFiles []FailedFile, findings []scanner.
 		},
 	}
 
-	enc := json.NewEncoder(r.w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(report)
+	r.writeJSON(report)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -778,7 +861,7 @@ type gitlabReport struct {
 	Scan            gitlabScanMeta        `json:"scan"`
 }
 
-func (r *Reporter) gitlabSummary(findings []scanner.Finding) {
+func buildGitlabReport(findings []scanner.Finding, status string) gitlabReport {
 	vulns := make([]gitlabVulnerability, 0, len(findings))
 	for idx, f := range findings {
 		sev := "Info"
@@ -793,12 +876,17 @@ func (r *Reporter) gitlabSummary(findings []scanner.Finding) {
 			sev = "Low"
 		}
 
+		sigID := f.SignatureID
+		if sigID == "" {
+			sigID = "unknown"
+		}
+
 		vulns = append(vulns, gitlabVulnerability{
-			ID:          fmt.Sprintf("crenox-%s-%d", f.SignatureID, idx+1),
+			ID:          fmt.Sprintf("crenox-%s-%d", sigID, idx+1),
 			Category:    "secret_detection",
 			Name:        f.Description,
 			Message:     fmt.Sprintf("Secret detected: %s", f.Description),
-			Description: fmt.Sprintf("Found exposed secret [%s] with %s severity at %s:%d", f.SignatureID, f.Severity, f.FilePath, f.Line),
+			Description: fmt.Sprintf("Found exposed secret [%s] with %s severity at %s:%d", sigID, f.Severity, f.FilePath, f.Line),
 			Severity:    sev,
 			Confidence:  "Confirmed",
 			Scanner: gitlabScannerInfo{
@@ -813,8 +901,8 @@ func (r *Reporter) gitlabSummary(findings []scanner.Finding) {
 			Identifiers: []gitlabIdentifier{
 				{
 					Type:  "crenox_rule_id",
-					Name:  fmt.Sprintf("Crenox Rule %s", f.SignatureID),
-					Value: f.SignatureID,
+					Name:  fmt.Sprintf("Crenox Rule %s", sigID),
+					Value: sigID,
 				},
 			},
 		})
@@ -827,83 +915,22 @@ func (r *Reporter) gitlabSummary(findings []scanner.Finding) {
 	scanMeta.Scanner.Version = version.Version
 	scanMeta.Scanner.Vendor.Name = "Crenox Security"
 	scanMeta.Type = "secret_detection"
-	scanMeta.Status = "success"
+	scanMeta.Status = status
 	scanMeta.StartTime = nowStr
 	scanMeta.EndTime = nowStr
 
-	rep := gitlabReport{
+	return gitlabReport{
 		Schema:          "https://gitlab.com/gitlab-org/security-products/security-report-schemas/-/raw/v15.0.0/dist/secret-detection-report-format.json",
 		Version:         "15.0.0",
 		Vulnerabilities: vulns,
 		Scan:            scanMeta,
 	}
-
-	enc := json.NewEncoder(r.w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(rep)
 }
 
-func (r *Reporter) gitlabIncomplete(failedFiles []FailedFile, findings []scanner.Finding) {
-	vulns := make([]gitlabVulnerability, 0, len(findings))
-	for idx, f := range findings {
-		sev := "Info"
-		switch strings.ToUpper(f.Severity) {
-		case "CRITICAL":
-			sev = "Critical"
-		case "HIGH":
-			sev = "High"
-		case "MEDIUM":
-			sev = "Medium"
-		case "LOW":
-			sev = "Low"
-		}
+func (r *Reporter) gitlabSummary(findings []scanner.Finding) {
+	r.writeJSON(buildGitlabReport(findings, "success"))
+}
 
-		vulns = append(vulns, gitlabVulnerability{
-			ID:          fmt.Sprintf("crenox-%s-%d", f.SignatureID, idx+1),
-			Category:    "secret_detection",
-			Name:        f.Description,
-			Message:     fmt.Sprintf("Secret detected: %s", f.Description),
-			Description: fmt.Sprintf("Found exposed secret [%s] with %s severity at %s:%d", f.SignatureID, f.Severity, f.FilePath, f.Line),
-			Severity:    sev,
-			Confidence:  "Confirmed",
-			Scanner: gitlabScannerInfo{
-				ID:   "crenox",
-				Name: "Crenox",
-			},
-			Location: gitlabLocation{
-				File:      f.FilePath,
-				StartLine: f.Line,
-				EndLine:   f.Line,
-			},
-			Identifiers: []gitlabIdentifier{
-				{
-					Type:  "crenox_rule_id",
-					Name:  fmt.Sprintf("Crenox Rule %s", f.SignatureID),
-					Value: f.SignatureID,
-				},
-			},
-		})
-	}
-
-	nowStr := time.Now().UTC().Format(time.RFC3339)
-	var scanMeta gitlabScanMeta
-	scanMeta.Scanner.ID = "crenox"
-	scanMeta.Scanner.Name = "Crenox"
-	scanMeta.Scanner.Version = version.Version
-	scanMeta.Scanner.Vendor.Name = "Crenox Security"
-	scanMeta.Type = "secret_detection"
-	scanMeta.Status = "failed"
-	scanMeta.StartTime = nowStr
-	scanMeta.EndTime = nowStr
-
-	rep := gitlabReport{
-		Schema:          "https://gitlab.com/gitlab-org/security-products/security-report-schemas/-/raw/v15.0.0/dist/secret-detection-report-format.json",
-		Version:         "15.0.0",
-		Vulnerabilities: vulns,
-		Scan:            scanMeta,
-	}
-
-	enc := json.NewEncoder(r.w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(rep)
+func (r *Reporter) gitlabIncomplete(_ []FailedFile, findings []scanner.Finding) {
+	r.writeJSON(buildGitlabReport(findings, "failed"))
 }

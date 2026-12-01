@@ -1343,3 +1343,51 @@ func TestScanner_ZeroTolerance_LowAndMediumFindings(t *testing.T) {
 		t.Errorf("expected finding with MEDIUM severity, got %+v", medFindings)
 	}
 }
+
+func TestScanner_InlineSuppression_SQLSemiPercentAndConsecutive(t *testing.T) {
+	s := defaultScanner()
+
+	content := strings.Join([]string{
+		"-- crenox:ignore",
+		`api1 := "ghp_IGNOREDBYDASHDASH12345678"`,
+		"; crenox:ignore",
+		`api2 := "ghp_IGNOREDBYSEMICOLON123456"`,
+		"% crenox:ignore",
+		`api3 := "ghp_IGNOREDBYPERCENT12345678"`,
+		"-- crenox:ignore",
+		"; crenox:ignore",
+		`api4 := "ghp_IGNOREDBYCONSECUTIVE123"`,
+		`api5 := "ghp_REALDETECTED1234567890abcd"`,
+	}, "\n")
+
+	findings := s.ScanContent("query.sql", []byte(content))
+	if len(findings) != 1 || findings[0].Token != "ghp_REALDETECTED1234567890abcd" {
+		t.Fatalf("expected only ghp_REALDETECTED1234567890abcd, got %+v", findings)
+	}
+}
+
+func TestScanner_AllowlistWithSlashGlob(t *testing.T) {
+	a := trie.Build(trie.BuiltinSignatures)
+	s := scanner.New(a, scanner.Options{
+		EntropyThreshold: 3.5,
+		MinSecretLength:  20,
+		AllowlistPatterns: []string{
+			"wJalr*EXAMPLEKEY",
+			"https://hooks.slack.com/services/T_ALLOWED/*",
+		},
+	})
+
+	content := strings.Join([]string{
+		`aws_secret := "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"`,
+		`slack_ok := "https://hooks.slack.com/services/T_ALLOWED/B_ALLOWED/AllowedSecret12345678901"`,
+		`slack_bad := "https://hooks.slack.com/services/T_BLOCKED/B_BLOCKED/BlockedSecret12345678901"`,
+	}, "\n")
+
+	findings := s.ScanContent("cfg.go", []byte(content))
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 non-allowlisted finding, got %d: %+v", len(findings), findings)
+	}
+	if !strings.Contains(findings[0].Token, "T_BLOCKED") {
+		t.Errorf("expected T_BLOCKED Slack webhook finding, got %+v", findings[0])
+	}
+}

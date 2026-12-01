@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/crenoxhq/crenox/v2/internal/scanner"
+	"github.com/fatih/color"
 )
 
 func TestReporter_PrintClean(t *testing.T) {
@@ -222,5 +224,165 @@ func TestReporter_PrintIncomplete_Pretty(t *testing.T) {
 	}
 	if !strings.Contains(out, "Commit blocked because the scan was incomplete") {
 		t.Errorf("expected pretty output to mention Commit blocked, got: %s", out)
+	}
+}
+
+func TestReporter_PlainFormat_NoANSI_WhenColorEnabled(t *testing.T) {
+	origNoColor := color.NoColor
+	color.NoColor = false
+	defer func() { color.NoColor = origNoColor }()
+
+	buf := new(bytes.Buffer)
+	rep := New(buf, FormatPlain)
+	findings := []scanner.Finding{
+		{
+			FilePath:      "main.go",
+			Line:          12,
+			Severity:      "CRITICAL",
+			DetectionTier: scanner.TierTrie,
+			SignatureID:   "aws-access-token",
+			Description:   "AWS Key",
+			Token:         "AKIAIOSFODNN7EXAMPLE",
+			LineContent:   "key = 'AKIAIOSFODNN7EXAMPLE'",
+		},
+	}
+
+	rep.PrintHeader()
+	rep.PrintSkipped("vendor/a.go", "excluded path")
+	rep.PrintFindings(findings)
+	rep.PrintSummary(findings, 10*time.Millisecond, 1)
+
+	if strings.Contains(buf.String(), "\x1b[") {
+		t.Errorf("FormatPlain emitted ANSI escape codes: %q", buf.String())
+	}
+}
+
+func TestRedactLineContent_UnicodeSafe(t *testing.T) {
+	// 'İ' (U+0130) expands from 2 UTF-8 bytes to 3 bytes under strings.ToLower.
+	line := "İİİ prefix token=akiaiosfodnn7example suffix"
+	got := RedactLineContent(line, "AKIAIOSFODNN7EXAMPLE")
+	if strings.Contains(strings.ToLower(got), "akiaiosfodnn7example") {
+		t.Errorf("token was not redacted: %q", got)
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("redacted output is invalid UTF-8: %q", got)
+	}
+}
+
+func TestTruncateForDisplay_UTF8Boundary(t *testing.T) {
+	// Multi-byte runes must never be split mid-rune.
+	input := "🔑🔐🔒🗝️🛡️abcdef"
+	got := truncateForDisplay(input, 4)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncateForDisplay produced invalid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Errorf("expected ellipsis suffix, got %q", got)
+	}
+}
+
+func TestSARIF_DeterministicSortedRules(t *testing.T) {
+	findings := []scanner.Finding{
+		{FilePath: "a.go", Line: 1, SignatureID: "z-rule", Description: "Z", Severity: "HIGH"},
+		{FilePath: "b.go", Line: 2, SignatureID: "a-rule", Description: "A", Severity: "HIGH"},
+		{FilePath: "c.go", Line: 3, SignatureID: "m-rule", Description: "M", Severity: "HIGH"},
+	}
+	buf := new(bytes.Buffer)
+	rep := New(buf, FormatSARIF)
+	rep.PrintSummary(findings, time.Millisecond, 3)
+
+	var report sarifReport
+	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
+		t.Fatalf("failed to parse SARIF: %v", err)
+	}
+	rules := report.Runs[0].Tool.Driver.Rules
+	if len(rules) != 3 {
+		t.Fatalf("expected 3 rules, got %d", len(rules))
+	}
+	if rules[0].ID != "a-rule" || rules[1].ID != "m-rule" || rules[2].ID != "z-rule" {
+		t.Errorf("expected rules sorted [a-rule m-rule z-rule], got %+v", rules)
+	}
+}
+
+func TestGitLabSAST_EmptySignatureIDFallback(t *testing.T) {
+	findings := []scanner.Finding{
+		{FilePath: "a.go", Line: 1, SignatureID: "", Description: "Generic", Severity: "HIGH"},
+	}
+	buf := new(bytes.Buffer)
+	rep := New(buf, FormatGitLabSAST)
+	rep.PrintSummary(findings, time.Millisecond, 1)
+
+	var report gitlabReport
+	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
+		t.Fatalf("failed to parse GitLab SAST: %v", err)
+	}
+	if len(report.Vulnerabilities) != 1 {
+		t.Fatalf("expected 1 vulnerability, got %d", len(report.Vulnerabilities))
+	}
+	if report.Vulnerabilities[0].ID != "crenox-unknown-1" {
+		t.Errorf("expected ID 'crenox-unknown-1', got %q", report.Vulnerabilities[0].ID)
+	}
+}
+
+func TestPrettySummary_ProTipGating(t *testing.T) {
+	t.Setenv("CI", "")
+	t.Setenv("CRENOX_NO_TIPS", "")
+
+	single := []scanner.Finding{
+		{FilePath: "app.go", Line: 1, SignatureID: "aws-access-key", Severity: "CRITICAL"},
+	}
+	multi := []scanner.Finding{
+		{FilePath: "a.go", Line: 1, SignatureID: "aws-access-key", Severity: "CRITICAL"},
+		{FilePath: "b.go", Line: 2, SignatureID: "stripe-live-secret", Severity: "CRITICAL"},
+		{FilePath: "c.go", Line: 3, SignatureID: "github-pat-classic", Severity: "CRITICAL"},
+	}
+	history := []scanner.Finding{
+		{FilePath: "abc1234:app.go", Line: 5, SignatureID: "aws-access-key", Severity: "CRITICAL"},
+	}
+
+	// Normal 1-finding commit: zero promo tip (non-annoying).
+	buf := new(bytes.Buffer)
+	New(buf, FormatPretty).PrintSummary(single, time.Millisecond, 1)
+	if strings.Contains(buf.String(), "Pro Tip:") {
+		t.Errorf("did not expect Pro Tip on single non-history finding")
+	}
+
+	// >=3 findings: fleet tip shown in Pretty mode.
+	buf.Reset()
+	New(buf, FormatPretty).PrintSummary(multi, time.Millisecond, 3)
+	if !strings.Contains(buf.String(), "Crenox Pro") {
+		t.Errorf("expected Crenox Pro tip on >=3 findings in FormatPretty")
+	}
+
+	// Historical finding: history redaction tip shown in Pretty mode.
+	buf.Reset()
+	New(buf, FormatPretty).PrintSummary(history, time.Millisecond, 1)
+	if !strings.Contains(buf.String(), "history redaction") {
+		t.Errorf("expected history redaction Pro tip on historical finding in FormatPretty")
+	}
+
+	// Machine formats (JSON, Plain, SARIF, GitLabSAST) must NEVER include Pro tips.
+	for _, fm := range []Format{FormatJSON, FormatPlain, FormatSARIF, FormatGitLabSAST} {
+		buf.Reset()
+		New(buf, fm).PrintSummary(history, time.Millisecond, 1)
+		if strings.Contains(buf.String(), "Pro Tip") || strings.Contains(buf.String(), "pro.html") {
+			t.Errorf("format %v leaked Pro tip into output: %s", fm, buf.String())
+		}
+	}
+
+	// CRENOX_NO_TIPS=1 and CI=true suppress the tip even in FormatPretty.
+	t.Setenv("CRENOX_NO_TIPS", "1")
+	buf.Reset()
+	New(buf, FormatPretty).PrintSummary(history, time.Millisecond, 1)
+	if strings.Contains(buf.String(), "Pro Tip:") {
+		t.Errorf("expected CRENOX_NO_TIPS=1 to suppress Pro Tip")
+	}
+
+	t.Setenv("CRENOX_NO_TIPS", "")
+	t.Setenv("CI", "true")
+	buf.Reset()
+	New(buf, FormatPretty).PrintSummary(history, time.Millisecond, 1)
+	if strings.Contains(buf.String(), "Pro Tip:") {
+		t.Errorf("expected CI=true to suppress Pro Tip")
 	}
 }

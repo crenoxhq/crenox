@@ -67,6 +67,10 @@ type Config struct {
 	// after magic-byte detection.  Defaults to false (skip binaries).
 	ScanBinaryFiles bool `yaml:"scan_binary_files"`
 
+	// IncludeTests controls whether Crenox scans test, fixture, and
+	// documentation files that are normally skipped.  Defaults to false.
+	IncludeTests bool `yaml:"include_tests"`
+
 	// CustomSignatures lists user-defined Aho-Corasick matching rules.
 	CustomSignatures []CustomSignature `yaml:"custom_signatures"`
 }
@@ -120,6 +124,10 @@ func defaultConfig() Config {
 			"**/var/lib/apt/**",
 			"**/var/lib/dpkg/**",
 			"**/*.ziphash",
+			"**/.env.example",
+			"**/.env.sample",
+			"**/.env.template",
+			"**/.example.env",
 		},
 		ExcludeExtensions: []string{
 			".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".svg",
@@ -137,6 +145,7 @@ func defaultConfig() Config {
 		Verbose:           false,
 		FailFast:          false,
 		ScanBinaryFiles:   false,
+		IncludeTests:      false,
 	}
 }
 
@@ -173,21 +182,35 @@ func Load(path string, targetDirs ...string) (*Config, error) {
 	return cfg.validate()
 }
 
-// findConfigFile searches the provided target directories, the current working
-// directory, and the user's home directory in that order.
+// findConfigFile searches the provided target directories (walking upward
+// toward parent directories until a .git boundary or filesystem root),
+// the current working directory, and the user's home directory in that order.
 func findConfigFile(targetDirs ...string) string {
 	for _, dir := range targetDirs {
 		if dir == "" {
 			continue
 		}
 		checkDir := dir
-		info, err := os.Stat(dir)
-		if err == nil && !info.IsDir() {
+		if info, err := os.Stat(dir); err == nil && !info.IsDir() {
 			checkDir = filepath.Dir(dir)
 		}
-		p := filepath.Join(checkDir, DefaultConfigFileName)
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			return p
+		if absDir, err := filepath.Abs(checkDir); err == nil {
+			checkDir = absDir
+		}
+		for cur := checkDir; ; {
+			p := filepath.Join(cur, DefaultConfigFileName)
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				return p
+			}
+			// Stop walking upward at a repository boundary.
+			if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
 		}
 	}
 
@@ -213,23 +236,43 @@ func findConfigFile(targetDirs ...string) string {
 // validate returns an error if the configuration contains impossible values,
 // and clamps edge-case values to sane bounds.
 func (c *Config) validate() (*Config, error) {
-	if c.EntropyThreshold < 0 || c.EntropyThreshold > math.Log2(256) {
+	if math.IsNaN(c.EntropyThreshold) || math.IsInf(c.EntropyThreshold, 0) || c.EntropyThreshold < 0 || c.EntropyThreshold > math.Log2(256) {
 		return nil, errors.New("entropy_threshold must be between 0 and 8")
 	}
 	if c.MinSecretLength < 1 {
 		c.MinSecretLength = 1
 	}
-	if c.MaxFileSizeBytes < 0 {
+	if c.MaxFileSizeBytes <= 0 {
 		c.MaxFileSizeBytes = DefaultMaxFileSizeBytes
 	}
 
+	for _, pat := range c.ExcludePaths {
+		if pat == "" {
+			return nil, errors.New("exclude_paths cannot contain empty patterns")
+		}
+		if _, err := filepath.Match(pat, ""); err != nil {
+			return nil, fmt.Errorf("exclude_paths pattern %q is invalid: %w", pat, err)
+		}
+	}
+
 	// Validate custom user signatures
+	seenIDs := make(map[string]struct{}, len(c.CustomSignatures))
 	for _, cs := range c.CustomSignatures {
 		if cs.ID == "" {
 			return nil, errors.New("custom signature 'id' cannot be empty")
 		}
+		if _, dup := seenIDs[cs.ID]; dup {
+			return nil, fmt.Errorf("duplicate custom signature id %q", cs.ID)
+		}
+		seenIDs[cs.ID] = struct{}{}
+
 		if cs.Prefix == "" {
 			return nil, errors.New("custom signature 'prefix' cannot be empty")
+		}
+		for i := 0; i < len(cs.Prefix); i++ {
+			if cs.Prefix[i] > 127 {
+				return nil, fmt.Errorf("custom signature %q prefix must contain only ASCII characters", cs.ID)
+			}
 		}
 		if cs.Regex != "" {
 			if _, err := regexp.Compile(cs.Regex); err != nil {

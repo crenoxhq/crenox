@@ -313,3 +313,94 @@ func TestJSONReporter_RedactsSecret(t *testing.T) {
 		t.Errorf("expected masked line_snippet in JSON, got %v", f0["line_snippet"])
 	}
 }
+
+func TestPlainReporter_ZeroANSIAndIncomplete(t *testing.T) {
+	mockFindings := []scanner.Finding{
+		{
+			FilePath:      "main.go",
+			Line:          3,
+			Severity:      "CRITICAL",
+			DetectionTier: scanner.TierTrie,
+			SignatureID:   "aws-access-key",
+			Description:   "AWS Access Key",
+			Token:         "AKIAIOSFODNN7EXAMPLE",
+			LineContent:   `k := "AKIAIOSFODNN7EXAMPLE"`,
+		},
+	}
+	failed := []reporter.FailedFile{
+		{Path: "unreadable.env", Err: bytes.ErrTooLarge},
+	}
+
+	buf := new(bytes.Buffer)
+	rep := reporter.New(buf, reporter.FormatPlain)
+	rep.PrintHeader()
+	rep.PrintSkipped("vendor/a.go", "excluded path")
+	rep.PrintFindings(mockFindings)
+	rep.PrintSummary(mockFindings, 10*time.Millisecond, 1)
+	rep.PrintClean(10*time.Millisecond, 0)
+	rep.PrintIncomplete(failed, mockFindings, 10*time.Millisecond, 1)
+
+	out := buf.String()
+	if bytes.Contains(buf.Bytes(), []byte("\x1b[")) {
+		t.Errorf("FormatPlain output contained ANSI escape sequence: %q", out)
+	}
+	if !bytes.Contains(buf.Bytes(), []byte("scan incomplete")) {
+		t.Errorf("expected PrintIncomplete text in plain output, got %q", out)
+	}
+}
+
+func TestReporters_PrintIncomplete_JSON_SARIF_GitLab(t *testing.T) {
+	failed := []reporter.FailedFile{
+		{Path: "secret.env", Err: bytes.ErrTooLarge},
+	}
+	mockFindings := []scanner.Finding{
+		{
+			FilePath:      "app.go",
+			Line:          7,
+			Severity:      "HIGH",
+			DetectionTier: scanner.TierTrie,
+			SignatureID:   "github-pat-classic",
+			Description:   "GitHub PAT",
+			Token:         "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+			LineContent:   `tok := "ghp_0123456789abcdefghijklmnopqrstuvwxyz"`,
+		},
+	}
+
+	// JSON
+	var jsonBuf bytes.Buffer
+	reporter.New(&jsonBuf, reporter.FormatJSON).PrintIncomplete(failed, mockFindings, 20*time.Millisecond, 1)
+	var jsonOut map[string]interface{}
+	if err := json.Unmarshal(jsonBuf.Bytes(), &jsonOut); err != nil {
+		t.Fatalf("JSON PrintIncomplete invalid JSON: %v", err)
+	}
+	if jsonOut["status"] != "scan_error" {
+		t.Errorf("expected status scan_error, got %v", jsonOut["status"])
+	}
+
+	// SARIF
+	var sarifBuf bytes.Buffer
+	reporter.New(&sarifBuf, reporter.FormatSARIF).PrintIncomplete(failed, mockFindings, 20*time.Millisecond, 1)
+	var sarifOut map[string]interface{}
+	if err := json.Unmarshal(sarifBuf.Bytes(), &sarifOut); err != nil {
+		t.Fatalf("SARIF PrintIncomplete invalid JSON: %v", err)
+	}
+	runs := sarifOut["runs"].([]interface{})
+	run0 := runs[0].(map[string]interface{})
+	invs := run0["invocations"].([]interface{})
+	inv0 := invs[0].(map[string]interface{})
+	if inv0["executionSuccessful"] != false {
+		t.Errorf("expected SARIF executionSuccessful=false, got %v", inv0["executionSuccessful"])
+	}
+
+	// GitLab SAST
+	var gitlabBuf bytes.Buffer
+	reporter.New(&gitlabBuf, reporter.FormatGitLabSAST).PrintIncomplete(failed, mockFindings, 20*time.Millisecond, 1)
+	var gitlabOut map[string]interface{}
+	if err := json.Unmarshal(gitlabBuf.Bytes(), &gitlabOut); err != nil {
+		t.Fatalf("GitLab PrintIncomplete invalid JSON: %v", err)
+	}
+	scanMeta := gitlabOut["scan"].(map[string]interface{})
+	if scanMeta["status"] != "failed" {
+		t.Errorf("expected GitLab scan.status='failed', got %v", scanMeta["status"])
+	}
+}

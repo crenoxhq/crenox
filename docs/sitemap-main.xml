@@ -4,13 +4,17 @@
         xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">
   <url>
     <loc>https://crenoxhq.github.io/crenox/</loc>
-    <lastmod>2026-11-04</lastmod>
+    <lastmod>2026-12-01</lastmod>
     <video:video>
       <video:thumbnail_loc>https://crenoxhq.github.io/crenox/social-preview.png</video:thumbnail_loc>
       <video:title>Crenox — Pre-Commit Git Secret Scanner Demonstration</video:title>
       <video:description>In-memory Git pre-commit secret detection and credential leak interception in Go.</video:description>
       <video:content_loc>https://crenoxhq.github.io/crenox/crenox-demo.mp4</video:content_loc>
     </video:video>
+  </url>
+  <url>
+    <loc>https://crenoxhq.github.io/crenox/release-v2.2.0.html</loc>
+    <lastmod>2026-12-01</lastmod>
   </url>
   <url>
     <loc>https://crenoxhq.github.io/crenox/pro.html</loc>

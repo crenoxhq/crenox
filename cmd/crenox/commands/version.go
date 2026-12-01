@@ -17,6 +17,7 @@ func NewVersionCmd() *cobra.Command {
 			fmt.Printf("Crenox version\n")
 			fmt.Printf("crenox %s (commit: %s, built: %s)\n", version.Version, version.Commit, version.Date)
 			fmt.Printf("Maintained by: CrenoxHQ | https://github.com/crenoxhq/crenox\n")
+			fmt.Printf("Enterprise Fleet Edition: Crenox Pro (30-day pilot) | https://crenoxhq.github.io/crenox/pro.html\n")
 		},
 	}
 }

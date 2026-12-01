@@ -25,7 +25,6 @@
     <meta property="og:image" content="https://crenoxhq.github.io/crenox/social-preview.png">
     <meta property="og:site_name" content="Crenox">
     <meta property="og:locale" content="en_US">
-    <meta property="og:locale:alternate" content="ar_AR">
  
     <!-- Twitter -->
     <meta name="twitter:card" content="summary_large_image">
@@ -39,12 +38,12 @@
     {
       "@context": "https://schema.org",
       "@type": "SoftwareApplication",
-      "name": "Crenox Pro",
-      "alternateName": ["Crenox Pro", "Crenox", "كرينوكس برو"],
-      "description": "An on-premises Git pre-commit security platform and credential leak interception engine written in Go.",
+      "name": "Crenox",
+      "alternateName": ["Crenox", "Crenox Pro", "كرينوكس"],
+      "description": "A zero-dependency Git pre-commit secret scanner and credential leak interception engine written in Go.",
       "operatingSystem": "Linux, macOS, Windows, Android (Termux)",
       "applicationCategory": "SecurityApplication",
-      "softwareVersion": "2.1.11",
+      "softwareVersion": "2.2.0",
       "codeRepository": "https://github.com/crenoxhq/crenox",
       "license": "https://github.com/crenoxhq/crenox/blob/main/LICENSE",
       "offers": {
@@ -59,7 +58,7 @@
       },
       "featureList": [
         "Sub-20ms local Git pre-commit secret scanning",
-        "135+ built-in modern provider and AI signatures",
+        "138 built-in modern provider and AI signatures",
         "Precomputed Shannon Entropy Log2 Look-Up Table",
         "GitLab Secret Detection SAST v15.0.0 and GitHub SARIF 2.1.0 output formats",
         "Zero-allocation hot scanning path"
@@ -86,7 +85,7 @@
           "name": "How does Crenox compare to Gitleaks?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Crenox is 3.8x to 154x faster than Gitleaks, maintains a strictly bounded 13-17 MB RAM footprint, eliminates heap allocations in the hot search path, and includes 135+ built-in signatures."
+            "text": "Crenox is 2.9x to 162x faster than Gitleaks, maintains a strictly bounded 13.6 – 18.4 MB RAM footprint, eliminates heap allocations in the hot search path, and includes 138 built-in signatures."
           }
         },
         {
@@ -167,6 +166,7 @@
             </div>
 
             <div class="nav-links" id="navLinks">
+                <a href="release-v2.2.0.html" class="nav-link" style="font-weight: 700;">v2.2.0 Highlights</a>
                 <a href="pro.html" class="nav-link" title="Crenox Pro — Enterprise Licensing &amp; Free Trial">Enterprise Pro</a>
                 <a href="#philosophy" class="nav-link">Philosophy</a>
                 <a href="#pipeline" class="nav-link">Pipeline</a>
@@ -200,6 +200,7 @@
 
             <div class="hero-actions">
                 <a href="#installation" class="btn btn-primary">Deploy Crenox Free</a>
+                <a href="release-v2.2.0.html" class="btn btn-secondary">What's New in v2.2.0 &rarr;</a>
                 <a href="pro.html" class="btn btn-secondary">
                     Crenox Pro (Free Trial &amp; Licensing) &rarr;
                 </a>
@@ -324,7 +325,7 @@
                             Copy
                         </button>
                     </div>
-                    <p class="install-cmd-desc">Build and compile directly into your $GOPATH/bin using Go 1.22 or later.</p>
+                    <p class="install-cmd-desc">Build and compile directly into your $GOPATH/bin using Go 1.23 or later.</p>
                 </div>
 
                 <!-- Panel 5: Standalone Binaries -->
@@ -405,7 +406,7 @@
             <p>Every file is parsed through an O(N) Aho-Corasick multi-pattern search trie. Custom user signatures and known credential templates are compiled directly into the state machine, allowing the engine to discover candidates in a single linear character pass.</p>
 
             <h3>Tier 2: Shannon Entropy Filtering</h3>
-            <p>Candidate tokens matched in the first pass are evaluated for character randomness. Crenox calculates the exact entropy of the string to differentiate actual randomized access tokens from standard code templates or placeholder variables.</p>
+            <p>Each line is scanned independently for high-entropy Base64 and Hex tokens using a precomputed Log2 Look-Up Table (LUT), catching unknown secrets that do not match any known prefix.</p>
 
             <h3>Tier 3: Context Analysis</h3>
             <p>Finally, the parser audits surrounding lines, variable assignments, and comments. This layer suppresses findings located in test assertions, mock environments, or lines specifically appended with a <code>// crenox:ignore</code> directive.</p>
@@ -429,7 +430,7 @@
                     <thead>
                         <tr>
                             <th>Audited Metric</th>
-                            <th>Crenox (<span class="latest-version">v2.1.11</span>)</th>
+                            <th>Crenox (<span class="latest-version">v2.2.0</span>)</th>
                             <th>Gitleaks (v8.18.2)</th>
                             <th>Betterleaks (v1.6.1)</th>
                         </tr>
@@ -509,7 +510,7 @@ pkg install crenox</pre>
             <p>Download pre-built binaries directly without dependencies. Example for Linux AMD64:</p>
             <pre class="font-mono">
 # 1. Download the target binary (example for Linux AMD64)
-wget https://github.com/crenoxhq/crenox/releases/download/<span class="latest-version">v2.1.11</span>/crenox-<span class="latest-version">v2.1.11</span>-linux-amd64 -O crenox
+wget https://github.com/crenoxhq/crenox/releases/download/<span class="latest-version">v2.2.0</span>/crenox-<span class="latest-version">v2.2.0</span>-linux-amd64 -O crenox
 
 # 2. Add execution permissions
 chmod +x crenox
@@ -526,7 +527,7 @@ crenox version</pre>
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/crenoxhq/crenox
-    rev: v2.1.11
+    rev: v2.2.0
     hooks:
       - id: crenox</pre>
 
@@ -589,7 +590,7 @@ custom_signatures:
     regex: "^mycompany_key_[a-zA-Z0-9]{32}$"</pre>
 
             <h3>Path & Extension Exclusions</h3>
-            <p>Skip specific folders (e.g. vendored dependencies) and file types to minimize scan time:</p>
+            <p>Skip specific folders (e.g. vendored dependencies) and file types to minimize scan time. Note: specifying <code>exclude_paths</code> or <code>exclude_extensions</code> replaces the built-in default list for that field rather than appending to it:</p>
             <pre class="font-mono">
 exclude_paths:
   - "vendor/**"
@@ -616,6 +617,12 @@ allowlist_patterns:
             
             <div style="margin: 2rem 0; border-top: 1px solid var(--color-border);">
                 <div style="padding: 1.5rem 0; border-bottom: 1px solid var(--color-border);">
+                    <p class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.5rem;">December 1, 2026</p>
+                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="release-v2.2.0.html" style="color: inherit; text-decoration: none;">v2.2.0: Unlimited 64KB+ Streaming, Quoted Special-Char Secrets, Zero Silent Doc Blind Spots &amp; 138 Rules</a></h4>
+                    <p style="font-size: 0.9rem; margin-bottom: 0; color: var(--color-text-muted);">Version 2.2.0 resolves every critical and high-severity issue from Fresh QA: fixes 64KB streaming truncation and cross-chunk PEM detection in <code>ScanReaderErr</code>, preserves all 15 special characters in quoted generic passwords/tokens, scans <code>README.md</code>, <code>*.md</code>, <code>*.rst</code>, <code>docs/</code>, and checksums by default while introducing <code>--include-tests</code>, adds WooCommerce REST (<code>ck_</code> / <code>cs_</code>, Issue #12) and <code>Bearer </code> detection (138 rules / 137 unique IDs), hardens subdirectory <code>crenox run</code> and fail-closed <code>install.sh</code> SHA-256 verification. <a href="release-v2.2.0.html" style="color: inherit; text-decoration: underline;">Read full v2.2.0 release notes &rarr;</a></p>
+                </div>
+
+                <div style="padding: 1.5rem 0; border-bottom: 1px solid var(--color-border);">
                     <p class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.5rem;">October 28, 2026</p>
                     <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/main/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.11: GitHub Token Suite Modernization, Zero-Allocation Context Hygiene &amp; 135+ Signatures</a></h4>
                     <p style="font-size: 0.9rem; margin-bottom: 0; color: var(--color-text-muted);">Version 2.1.11 modernizes secret detection across the complete GitHub token architecture (adding User-to-Server <code>ghu_</code> tokens, stateless JWT Server-to-Server App installation tokens <code>ghs_</code> up to 600 characters, fine-grained PATs <code>github_pat_</code> with segment underscores up to 120 characters, and modern environment token prefixes), expands Tier 1 built-in signature coverage to 135+ patterns with OpenRouter and Postman API keys, introduces zero-allocation stack-buffered self-assignment suppression (<code>0 allocs/op</code>) while preserving <code>.env</code> defaults, suppresses framework schema validation casts (<code>nullable|string</code>, <code>encrypted</code>) and redacted Bearer-scheme auth headers, eliminates pure numeric string false positives from Shannon entropy scanning, and honors community contributions across the open-source ecosystem.</p>
@@ -641,37 +648,37 @@ allowlist_patterns:
 
                 <div style="padding: 1.5rem 0; border-bottom: 1px solid var(--color-border);">
                     <p class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.5rem;">September 3, 2026</p>
-                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/dev/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.7: Android Seccomp Fix, Zero-Allocation Context Classifiers & Git ANSI Sanitization</a></h4>
+                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/main/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.7: Android Seccomp Fix, Zero-Allocation Context Classifiers & Git ANSI Sanitization</a></h4>
                     <p style="font-size: 0.9rem; margin-bottom: 0; color: var(--color-text-muted);">Version 2.1.7 introduces dedicated Android/Termux cross-compilation resolving Linux Seccomp faccessat2 restrictions (SIGSYS), eliminates per-token heap allocations across Tier 3 context classifiers (achieving 0 B/op, 0 allocs/op in hot search paths), and hardens Git history/diff scanning with automatic ANSI color stripping (--no-color) and mnemonic prefix support.</p>
                 </div>
 
                 <div style="padding: 1.5rem 0; border-bottom: 1px solid var(--color-border);">
                     <p class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.5rem;">August 15, 2026</p>
-                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/dev/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.6: 125+ Signatures, Shannon Log2 LUT (+41.4% Throughput), GitLab SAST & Digest Suppression</a></h4>
+                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/main/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.6: 125+ Signatures, Shannon Log2 LUT (+41.4% Throughput), GitLab SAST & Digest Suppression</a></h4>
                     <p style="font-size: 0.9rem; margin-bottom: 0; color: var(--color-text-muted);">Version 2.1.6 expands built-in signature coverage to 125+ patterns (adding Cohere, Together AI, Mistral AI, Datadog, and AWS AppSync), accelerates Shannon entropy analysis by +41.4% using a precomputed Log2 Look-Up Table (LUT), implements native GitLab Secret Detection SAST report generation (-f gitlab-sast), and eliminates false positives on package digests, Go module checksums (h1:, .ziphash), and SRI attributes.</p>
                 </div>
 
                 <div style="padding: 1.5rem 0; border-bottom: 1px solid var(--color-border);">
                     <p class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.5rem;">AUGUST 8, 2026</p>
-                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/dev/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.5: 9.8x Benchmark Speedup, hasDiversity Entropy Pre-Filter & Inline Directive Suppression</a></h4>
+                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/main/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.5: 9.8x Benchmark Speedup, hasDiversity Entropy Pre-Filter & Inline Directive Suppression</a></h4>
                     <p style="font-size: 0.9rem; margin-bottom: 0; color: var(--color-text-muted);">Version 2.1.5 introduces a mathematical O(n) diversity pre-filter (hasDiversity) in the Shannon entropy engine yielding a 39% scan speedup on massive codebases, inline #nosec / // nolint directive suppression, fmt.Sprintf format-string verb filtering, O(1) deduplication, 30+ modern provider signatures, and 9.8x average speedup over Gitleaks across real-world open-source benchmarks.</p>
                 </div>
 
                 <div style="padding: 1.5rem 0; border-bottom: 1px solid var(--color-border);">
                     <p class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.5rem;">JULY 20, 2026</p>
-                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/dev/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.4: Minified JS Capping, Lazy Buffer Allocation & 100% Test Coverage</a></h4>
+                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/main/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.4: Minified JS Capping, Lazy Buffer Allocation & 100% Test Coverage</a></h4>
                     <p style="font-size: 0.9rem; margin-bottom: 0; color: var(--color-text-muted);">Version 2.1.4 introduces 8KB line buffer capping protection against 15MB+ minified files (achieving a 53x scanning speedup), lazy buffer allocation dropping clean file memory footprint by 480x, and a 100% pass comprehensive test suite across all core internal packages.</p>
                 </div>
 
                 <div style="padding: 1.5rem 0; border-bottom: 1px solid var(--color-border);">
                     <p class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.5rem;">JULY 18, 2026</p>
-                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/dev/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.3: Dynamic Streaming, Pruned Walks & Allocation-free Entropy</a></h4>
+                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/main/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.3: Dynamic Streaming, Pruned Walks & Allocation-free Entropy</a></h4>
                     <p style="font-size: 0.9rem; margin-bottom: 0; color: var(--color-text-muted);">Version 2.1.3 introduces dynamic bounded-channel scanning (reducing peak memory by 22.6%), early directory walk exclusion pruning, and zero-allocation inlined token extraction loops within the entropy scanning paths to completely eliminate closure-based garbage collection overhead.</p>
                 </div>
 
                 <div style="padding: 1.5rem 0; border-bottom: 1px solid var(--color-border);">
                     <p class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.5rem;">JULY 17, 2026</p>
-                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/dev/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.2: New Signatures, Deduplication Overhaul & Cloud Benchmark</a></h4>
+                    <h4 style="margin: 0 0 0.5rem 0; font-family: var(--font-serif-en); font-size: 1.5rem; font-weight: 400;"><a href="https://github.com/crenoxhq/crenox/blob/main/CHANGELOG.md" target="_blank" style="color: inherit; text-decoration: none;">v2.1.2: New Signatures, Deduplication Overhaul & Cloud Benchmark</a></h4>
                     <p style="font-size: 0.9rem; margin-bottom: 0; color: var(--color-text-muted);">Version 2.1.2 adds 8 new built-in provider signatures (Slack/Discord Webhooks, GitHub Client IDs, MongoDB/Postgres DSNs, AWS Secret Key variables), hardens the 4-level deduplication chain, validates PEM keys against footer presence, and introduces an auditable GitHub Actions cloud benchmark comparing Crenox against Gitleaks and Betterleaks.</p>
                 </div>
 
@@ -729,6 +736,7 @@ allowlist_patterns:
                 </a>
             </div>
             <div class="footer-links">
+                <a href="release-v2.2.0.html" class="footer-link">v2.2.0 Release Notes</a>
                 <a href="pro.html" class="footer-link">Enterprise Pro</a>
                 <a href="release-v1.0.1.html" class="footer-link">Pro v1.0.1-beta (Pre-Release)</a>
                 <a href="https://github.com/crenoxhq/crenox" target="_blank" class="footer-link">GitHub Repository</a>
@@ -742,7 +750,7 @@ allowlist_patterns:
     <!-- Asciinema Player JS -->
     <script src="https://cdn.jsdelivr.net/npm/asciinema-player@3/dist/bundle/asciinema-player.min.js"></script>
     <script>
-        AsciinemaPlayer.create("demo.cast?v=2.1.11", document.getElementById("terminal-demo"), {
+        AsciinemaPlayer.create("demo.cast?v=2.2.0", document.getElementById("terminal-demo"), {
             cols: 105,
             rows: 24,
             autoPlay: true,

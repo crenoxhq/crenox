@@ -21,7 +21,12 @@ echo
 case "${1:-test}" in
   test)
     echo "Running all unit and integration tests..."
-    go test ./... -v -count=1 -timeout 60s -race
+    if go test -race -run=^$ ./cmd/crenox/commands >/dev/null 2>&1; then
+      go test ./... -v -count=1 -timeout 60s -race
+    else
+      echo "Race detector not supported on this platform; running tests without -race..."
+      go test ./... -v -count=1 -timeout 60s
+    fi
     echo
     echo "All tests passed."
     ;;

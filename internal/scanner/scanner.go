@@ -93,8 +93,11 @@ type Options struct {
 	DisableTrie       bool
 	DisableEntropy    bool
 	DisableContext    bool
+	IncludeTests      bool
 	AllowlistPatterns []string
 }
+
+const maxScanLineLen = 8192
 
 // Scanner is the central scanning engine.
 type Scanner struct {
@@ -122,21 +125,61 @@ func (s *Scanner) isDuplicateMatch(seen map[string]bool, newMatch Finding) bool 
 }
 
 // isAllowed checks if the token matches any of the glob patterns in the allowlist.
+// Unlike filepath.Match, '*' is allowed to match across '/' characters so base64
+// tokens and URLs containing '/' match glob allowlist patterns cleanly.
 func (s *Scanner) isAllowed(token string) bool {
 	if len(s.opts.AllowlistPatterns) == 0 {
 		return false
 	}
 	for _, pattern := range s.opts.AllowlistPatterns {
-		matched, err := filepath.Match(pattern, token)
-		if err == nil && matched {
+		if pattern == token || globMatch(pattern, token) {
 			return true
 		}
-		// Also allow exact substring match just in case
-		if pattern == token {
-			return true
+		if !strings.ContainsRune(token, '/') && !strings.ContainsRune(pattern, '/') {
+			if matched, err := filepath.Match(pattern, token); err == nil && matched {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// globMatch matches s against pattern where '*' matches any sequence of bytes
+// (including '/') and '?' matches any single byte.
+func globMatch(pattern, s string) bool {
+	px, sx := 0, 0
+	nextPx, nextSx := 0, 0
+	for px < len(pattern) || sx < len(s) {
+		if px < len(pattern) {
+			c := pattern[px]
+			if c == '?' {
+				if sx < len(s) {
+					px++
+					sx++
+					continue
+				}
+			} else if c == '*' {
+				nextPx = px
+				nextSx = sx + 1
+				px++
+				continue
+			} else {
+				if sx < len(s) && s[sx] == c {
+					px++
+					sx++
+					continue
+				}
+			}
+		}
+		if nextSx > 0 && nextSx <= len(s) {
+			px = nextPx + 1
+			sx = nextSx
+			nextSx++
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // fmtVerbRE matches printf-style format verbs so they can be rejected as tokens.
@@ -191,12 +234,14 @@ func bytesContainsLower(b []byte, lowerSub string) bool {
 
 var (
 	crenoxIgnoreBytes = []byte("crenox:ignore")
-	prefixSlash         = []byte("//")
-	prefixHash          = []byte("#")
-	prefixBlock         = []byte("/*")
-	prefixHtml          = []byte("<!--")
+	prefixSlash       = []byte("//")
+	prefixHash        = []byte("#")
+	prefixBlock       = []byte("/*")
+	prefixHtml        = []byte("<!--")
+	prefixDashDash    = []byte("--")
+	prefixSemi        = []byte(";")
+	prefixPercent     = []byte("%")
 )
-
 
 // scanBufPool caches the streaming buffers to avoid heap thrashing and reduce peak RSS.
 var scanBufPool = sync.Pool{
@@ -225,24 +270,35 @@ func (s *Scanner) ScanContent(filePath string, content []byte) []Finding {
 // ScanReader runs the full three-tier pipeline against content streamed from an io.Reader
 // and returns all confirmed Findings.
 func (s *Scanner) ScanReader(filePath string, r io.Reader) []Finding {
+	findings, _ := s.ScanReaderErr(filePath, r)
+	return findings
+}
+
+// ScanReaderErr runs the full three-tier pipeline against content streamed from an io.Reader
+// and returns all confirmed Findings or an error if reading fails (fail-closed on non-EOF errors).
+func (s *Scanner) ScanReaderErr(filePath string, r io.Reader) ([]Finding, error) {
+	normPath := crenoxcontext.StripCommitPrefix(filePath)
+
 	// Fast-path: skip files that are known to never contain production secrets.
-	if isKnownSafeFile(filePath) {
-		return nil
+	if isKnownSafeFile(normPath) {
+		return nil, nil
 	}
+
 	var findings []Finding
-	isSource := isSourceCodeFile(filePath)
-	ext := strings.ToLower(filepath.Ext(filePath))
-	isNetrc := filepath.Base(filePath) == ".netrc"
-	isEntropyExcluded := ext == ".pem" || ext == ".rsa" || ext == ".crt" || ext == ".pub" ||
-		ext == ".json" || ext == ".nix" || ext == ".lock" || ext == ".sum" ||
-		ext == ".xml" || ext == ".html" || ext == ".md" || ext == ".txt" ||
-		ext == ".log" || ext == ".sql" || ext == ".yaml" || ext == ".yml" ||
-		ext == ".toml" || ext == ".gradle" || ext == ".kts" || ext == ".cmake" ||
+	isSource := isSourceCodeFile(normPath)
+	ext := strings.ToLower(filepath.Ext(normPath))
+	isNetrc := filepath.Base(normPath) == ".netrc"
+	isAlwaysEntropyExcluded := ext == ".pem" || ext == ".rsa" || ext == ".crt" || ext == ".pub" ||
+		ext == ".nix" || ext == ".lock" || ext == ".sum" ||
+		ext == ".xml" || ext == ".html" || ext == ".md" ||
+		ext == ".gradle" || ext == ".kts" || ext == ".cmake" ||
 		ext == ".patch" || ext == ".diff" || ext == ".plist" || ext == ".editorconfig" ||
-		strings.Contains(filePath, "package-lock.json") ||
-		strings.Contains(filePath, "yarn.lock") ||
-		strings.Contains(filePath, "pnpm-lock.yaml") ||
-		strings.Contains(filePath, "bun.lock")
+		strings.Contains(normPath, "package-lock.json") ||
+		strings.Contains(normPath, "yarn.lock") ||
+		strings.Contains(normPath, "pnpm-lock.yaml") ||
+		strings.Contains(normPath, "bun.lock")
+	isNonAssignEntropyExcluded := ext == ".json" || ext == ".yaml" || ext == ".yml" ||
+		ext == ".toml" || ext == ".sql" || ext == ".txt" || ext == ".log"
 
 	var decBufArray [8192]byte
 	decBuf := decBufArray[:]
@@ -253,162 +309,71 @@ func (s *Scanner) ScanReader(filePath string, r io.Reader) []Finding {
 	clear(seenFindings)
 	defer seenFindingsPool.Put(seenFindingsPtr)
 
-	// Retrieve a reusable 64 KB streaming buffer from the pool
+	// Retrieve a reusable 64 KB streaming buffer from the pool.
 	bufPtr := scanBufPool.Get().(*[]byte)
 	buf := *bufPtr
 	defer scanBufPool.Put(bufPtr)
 
-	// We don't need a global map anymore since we process line by line.
 	lineNum := 0
 	skipNextLine := false
 	hasPEMEnd := false
 	var prevLineTrim []byte // track the previous trimmed line for multiline macro context
-
-	leftover := []byte{}
-	leftoverOversized := false
 	var compBuf [512]byte
-	var mergeBuf []byte // allocated lazily only when a read boundary splits a line
 
-	for {
-		n, err := r.Read(buf)
-		if n == 0 {
-			if err == io.EOF {
-				break
-			}
-			break
+	processLine := func(rawLine []byte) {
+		// Strip trailing '\r' if present.
+		if len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\r' {
+			rawLine = rawLine[:len(rawLine)-1]
 		}
 
-		var chunk []byte
-		if len(leftover) > 0 {
-			needed := len(leftover) + n
-			if needed > 8192 {
-				// Prevent memory/time explosion on minified files with 4MB+ lines.
-				leftover = leftover[:0]
-				leftoverOversized = true
-				chunk = buf[:n]
-			} else {
-				if needed > len(mergeBuf) {
-					mergeBuf = make([]byte, needed*2)
-				}
-				chunk = mergeBuf[:needed]
-				copy(chunk, leftover)
-				copy(chunk[len(leftover):], buf[:n])
-				leftover = leftover[:0]
-			}
-		} else {
-			chunk = buf[:n]
-		}
-
-		if leftoverOversized {
-			lastNL := bytes.LastIndexByte(chunk, '\n')
-			if lastNL == -1 {
-				continue // still skipping the current oversized line
-			}
-			leftoverOversized = false
-			chunk = chunk[lastNL+1:]
-		}
-
-		lastNL := bytes.LastIndexByte(chunk, '\n')
-		var processChunk []byte
-		if err == io.EOF || n < len(buf) {
-			processChunk = chunk
-			leftover = leftover[:0]
-		} else if lastNL == -1 {
-			if len(chunk) > 8192 {
-				leftoverOversized = true
-				leftover = leftover[:0]
-			} else {
-				leftover = append(leftover, chunk...)
-			}
-			continue
-		} else {
-			processChunk = chunk[:lastNL]
-			rem := chunk[lastNL+1:]
-			if len(rem) > 8192 {
-				leftoverOversized = true
-				leftover = leftover[:0]
-			} else {
-				leftover = append(leftover, rem...)
-			}
-		}
-
-		start := 0
-		for start < len(processChunk) {
-			lineNum++
-			end := bytes.IndexByte(processChunk[start:], '\n')
-			var rawLine []byte
-			if end == -1 {
-				rawLine = processChunk[start:]
-				start = len(processChunk)
-			} else {
-				rawLine = processChunk[start : start+end]
-				start = start + end + 1
-			}
-
-			// Strip trailing '\r' if present
-			if len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\r' {
-				rawLine = rawLine[:len(rawLine)-1]
-			}
-
-			lineTrim := bytes.TrimSpace(rawLine)
-			if bytes.HasPrefix(lineTrim, []byte("-----END ")) {
+		lineTrim := bytes.TrimSpace(rawLine)
+		if !hasPEMEnd {
+			if idx := bytes.Index(lineTrim, []byte("-----END ")); idx != -1 && bytes.Contains(lineTrim[idx+9:], []byte("-----")) {
 				hasPEMEnd = true
 			}
+		}
 
 		// ── Speed: skip extremely long lines (data-URLs, minified JS, base64 blobs)
 		// Lines > 4096 bytes cannot realistically contain a typed secret token.
 		if len(lineTrim) > 4096 {
-			continue
+			skipNextLine = false
+			prevLineTrim = prevLineTrim[:0]
+			return
 		}
 
 		// ── Inline Suppression (crenox:ignore) ──────────────────────────────
+		if bytes.Contains(lineTrim, crenoxIgnoreBytes) {
+			isCommentIgnore := bytes.HasPrefix(lineTrim, prefixSlash) ||
+				bytes.HasPrefix(lineTrim, prefixHash) ||
+				bytes.HasPrefix(lineTrim, prefixBlock) ||
+				bytes.HasPrefix(lineTrim, prefixHtml) ||
+				bytes.HasPrefix(lineTrim, prefixDashDash) ||
+				bytes.HasPrefix(lineTrim, prefixSemi) ||
+				bytes.HasPrefix(lineTrim, prefixPercent)
+			if isCommentIgnore {
+				skipNextLine = true
+			} else {
+				skipNextLine = false
+			}
+			prevLineTrim = append(prevLineTrim[:0], lineTrim...)
+			return
+		}
 		if skipNextLine {
 			skipNextLine = false
-			continue
-		}
-		if bytes.Contains(lineTrim, crenoxIgnoreBytes) {
-			if bytes.HasPrefix(lineTrim, prefixSlash) || bytes.HasPrefix(lineTrim, prefixHash) || bytes.HasPrefix(lineTrim, prefixBlock) || bytes.HasPrefix(lineTrim, prefixHtml) {
-				skipNextLine = true
-			}
-			continue
+			prevLineTrim = append(prevLineTrim[:0], lineTrim...)
+			return
 		}
 
-		// ── Skip code comment lines (// and #) but NOT log/data lines ─────────
-		// Log lines start with digits (timestamps) or letters. Only skip lines
-		// that are clearly source-code comments (start with // or #).
-		// Do NOT skip lines starting with digits — those are log timestamps.
-		isCodeComment := bytes.HasPrefix(lineTrim, prefixSlash) || bytes.HasPrefix(lineTrim, prefixHash)
-		if isCodeComment {
-			if bytes.HasPrefix(lineTrim, prefixSlash) {
-				lineTrim = bytes.TrimSpace(bytes.TrimPrefix(lineTrim, prefixSlash))
-			} else if bytes.HasPrefix(lineTrim, prefixHash) {
-				lineTrim = bytes.TrimSpace(bytes.TrimPrefix(lineTrim, prefixHash))
-			}
-			// We strip the comment prefix and let the pipeline process the inner content.
-			// Tier 3's SafeComment classification will properly suppress it if needed,
-			// which is the architecturally correct approach for handling comments.
+		// ── Strip code comment prefixes (// and #) so Tier 1/2 still run;
+		// Tier 3 Classify handles SafeComment suppression cleanly.
+		if bytes.HasPrefix(lineTrim, prefixSlash) {
+			lineTrim = bytes.TrimSpace(bytes.TrimPrefix(lineTrim, prefixSlash))
+		} else if bytes.HasPrefix(lineTrim, prefixHash) {
+			lineTrim = bytes.TrimSpace(bytes.TrimPrefix(lineTrim, prefixHash))
 		}
 
 		// ── Value isolation ───────────────────────────────────────────────────
-		// CRITICAL FIX: We must isolate only the secret *value* portion of the
-		// line, not format strings, variable names, or function arguments.
-		//
-		// Strategy:
-		//  1. If the line contains an assignment operator (:= or =), extract
-		//     only the RHS, then further isolate the first quoted literal or the
-		//     first whitespace-delimited token from the RHS.
-		//  2. If there is no assignment, scan only the content of quoted string
-		//     literals on the line (what lives between quote chars).
-		//
-		// This prevents "token=%s" format verbs, SQL bind params like
-		// "password=?", and variable names like "ACAccountSID" from being
-		// treated as secret values.
-
 		val, isAssignment := extractSecretValue(lineTrim, isSource)
-		// We do not 'continue' here if val == nil, because we still want to run
-		// the Tier 1 Aho-Corasick automaton on the full line to catch leaks
-		// dumped directly in logs, text files, or raw JSON.
-
 		targetStr := val
 		if targetStr == nil {
 			targetStr = lineTrim
@@ -421,7 +386,11 @@ func (s *Scanner) ScanReader(filePath string, r io.Reader) []Finding {
 		// ── Build the compact form (strip string-joining noise) ───────────────
 		var compVal []byte
 		var cLen int
-		if vLen >= 16 && vLen <= 400 {
+		minCompLen := 16
+		if s.opts.MinSecretLength > 0 && s.opts.MinSecretLength < minCompLen {
+			minCompLen = s.opts.MinSecretLength
+		}
+		if vLen >= minCompLen && vLen <= 400 {
 			for _, b := range targetStr {
 				if b != ' ' && b != '+' && b != '.' && b != '"' && b != '\'' && b != '`' {
 					if cLen < len(compBuf) {
@@ -434,517 +403,144 @@ func (s *Scanner) ScanReader(filePath string, r io.Reader) []Finding {
 		}
 
 		hasSpace := bytes.ContainsRune(targetStr, ' ')
-		if hasSpace {
-			spaceCount := bytes.Count(targetStr, []byte{' '})
-			// Space counts of 11, 14, 17, 20, and 23 correspond strictly to
-			// 12, 15, 18, 21, and 24-word BIP-39 crypto wallet recovery phrases.
-			if spaceCount == 11 || spaceCount == 14 || spaceCount == 17 || spaceCount == 20 || spaceCount == 23 {
-				if isStrictBip39Mnemonic(string(targetStr)) {
-					if !s.opts.DisableContext && crenoxcontext.IsTestFilePath(filePath) {
-						continue
-					}
-					findings = append(findings, Finding{
-						FilePath:      filePath,
-						Line:          lineNum,
-						LineContent:   string(rawLine),
-						Token:         cleanToken(string(targetStr)),
-						Entropy:       0,
-						DetectionTier: TierTrie,
-						SignatureID:   "bip39-mnemonic",
-						Description:   "BIP-39 Crypto Recovery Seed",
-						Severity:      "CRITICAL",
-					})
-					continue
-				}
-			}
-		}
-		if !s.opts.DisableTrie && s.automaton != nil {
-			// CRITICAL: We search the FULL lineTrim to catch leaked tokens in logs,
-			// raw JSON, or unstructured text, bypassing the strict assignment rules.
-			searchMatches = s.automaton.Search(lineTrim, searchMatches)
-			matches := searchMatches
-			hasMatches := len(matches) > 0
-			for _, m := range matches {
-				// Whole-word boundary check: skip matches embedded inside a larger
-				// alphanumeric identifier (e.g. "tcf_exts_for_each_action" triggering
-				// the cloudflare cf_ rule). Applied to ALL rules, not just generic-.
-				// Exception: prefixes that start with '_' are intentional suffix-
-				// matchers (e.g. _GITHUB_TOKEN to catch JEKYLL_GITHUB_TOKEN), so we
-				// skip the boundary check for those.
-				if len(m.Sig.Prefix) == 0 || m.Sig.Prefix[0] != '_' {
-					startIdx := m.Offset - len(m.Sig.Prefix) + 1
-					if startIdx > 0 {
-						prevChar := lineTrim[startIdx-1]
-						if (prevChar >= 'a' && prevChar <= 'z') || (prevChar >= 'A' && prevChar <= 'Z') || (prevChar >= '0' && prevChar <= '9') || prevChar == '_' {
-							continue
-						}
-					}
-				}
-				token := extractTokenFromOffset(lineTrim, m.Sig, m.Offset, isSource, isNetrc)
-				if token == "" {
-					continue
-				}
 
-				if !isPlausibleSecretToken(token, m.Sig.Prefix, m.Sig.ID, s.opts.MinSecretLength) {
-					continue
-				}
-				if m.Sig.Validator != nil && !m.Sig.Validator.MatchString(token) {
-					continue
-				}
-				if len(token) > 0 && token[0] == '%' && fmtVerbRE.MatchString(token) {
-					continue
-				}
-				decision := crenoxcontext.Real
-				if !s.opts.DisableContext {
-					decision = crenoxcontext.Classify(filePath, string(rawLine), token, m.Sig.ID)
-					if decision == crenoxcontext.Real {
-						decision = crenoxcontext.ClassifyWithPrev(filePath, string(rawLine), string(prevLineTrim), token, m.Sig.ID)
-					}
-				}
-				if decision == crenoxcontext.Real {
-					if s.isAllowed(token) {
-						continue
-					}
-					newMatch := Finding{
-						FilePath:      filePath,
-						Line:          lineNum,
-						LineContent:   string(rawLine),
-						Token:         cleanToken(token),
-						Entropy:       entropy.Shannon([]byte(token)),
-						DetectionTier: TierTrie,
-						SignatureID:   m.Sig.ID,
-						Description:   m.Sig.Description,
-						Severity:      m.Sig.Severity,
-					}
-					if s.isDuplicateMatch(seenFindings, newMatch) {
-						replaced := false
-						for idx, existing := range findings {
-							if existing.Line == newMatch.Line && existing.Token == newMatch.Token {
-								// Prioritize Pattern (TierTrie) over Entropy (TierEntropy) on the same line
-								if existing.DetectionTier == TierEntropy && newMatch.DetectionTier == TierTrie {
-									findings[idx] = newMatch
-									replaced = true
-									break
-								}
-								if existing.DetectionTier == TierTrie && newMatch.DetectionTier == TierEntropy {
-									replaced = true
-									break
-								}
-								// Prioritize specific rules over generic rules on the same line
-								existingIsGeneric := strings.HasPrefix(existing.SignatureID, "generic-")
-								newIsGeneric := strings.HasPrefix(newMatch.SignatureID, "generic-")
-								if existingIsGeneric && !newIsGeneric {
-									findings[idx] = newMatch
-									replaced = true
-									break
-								}
-								if !existingIsGeneric && newIsGeneric {
-									replaced = true
-									break
-								}
-								// Otherwise, prioritize higher severity
-								if severityWeight(newMatch.Severity) > severityWeight(existing.Severity) {
-									findings[idx] = newMatch
-									replaced = true
-									break
-								}
-								// If severities are equal, prioritize the shorter token (more precise)
-								if severityWeight(newMatch.Severity) == severityWeight(existing.Severity) && len(newMatch.Token) < len(existing.Token) {
-									findings[idx] = newMatch
-									replaced = true
-									break
-								}
-								replaced = true
-								break
-							}
-						}
-						if !replaced {
-							continue
-						}
-					} else {
-						findings = append(findings, newMatch)
-					}
-				}
-			}
-
-			// Process compMatches if needed
-			if !hasMatches && cLen > 0 && cLen < vLen {
-				searchMatches = s.automaton.Search(compVal, searchMatches)
-				compMatches := searchMatches
-				for _, m := range compMatches {
-					{
-						startIdx := m.Offset - len(m.Sig.Prefix) + 1
-						if startIdx > 0 {
-							prevChar := compVal[startIdx-1]
-							if (prevChar >= 'a' && prevChar <= 'z') || (prevChar >= 'A' && prevChar <= 'Z') || (prevChar >= '0' && prevChar <= '9') || prevChar == '_' {
-								continue
-							}
-						}
-					}
-					token := extractTokenFromOffset(compVal, m.Sig, m.Offset, isSource, isNetrc)
-					if token == "" {
-						continue
-					}
-
-					if !isPlausibleSecretToken(token, m.Sig.Prefix, m.Sig.ID, s.opts.MinSecretLength) {
-						continue
-					}
-					if m.Sig.Validator != nil && !m.Sig.Validator.MatchString(token) {
-						continue
-					}
-					if len(token) > 0 && token[0] == '%' && fmtVerbRE.MatchString(token) {
-						continue
-					}
-					if s.isAllowed(token) {
-						continue
-					}
-					decision := crenoxcontext.Real
-					if !s.opts.DisableContext {
-						decision = crenoxcontext.Classify(filePath, string(rawLine), token, m.Sig.ID)
-					}
-					if decision == crenoxcontext.Real {
-						newMatch := Finding{
-							FilePath:      filePath,
-							Line:          lineNum,
-							LineContent:   string(rawLine),
-							Token:         cleanToken(token),
-							Entropy:       entropy.Shannon([]byte(token)),
-							DetectionTier: TierTrie,
-							SignatureID:   m.Sig.ID,
-							Description:   m.Sig.Description,
-							Severity:      m.Sig.Severity,
-						}
-						if s.isDuplicateMatch(seenFindings, newMatch) {
-							continue
-						}
-						findings = append(findings, newMatch)
-					}
-				}
-			}
-		}
-
-		// ── Single-Layer Base64 Decoding ─────────────────────────────
-		if cLen >= 20 {
-			isB64 := true
-			for _, b := range compVal {
-				if !(b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '+' || b == '/' || b == '=') {
-					isB64 = false
-					break
-				}
-			}
-			if isB64 {
-				decLen := base64.StdEncoding.DecodedLen(len(compVal))
-				var decodedVal []byte
-				var err error
-				n := 0
-				if decLen <= len(decBuf) {
-					n, err = base64.StdEncoding.Decode(decBuf, compVal)
-					if err == nil {
-						decodedVal = decBuf[:n]
-					}
-				} else {
-					tempBuf := make([]byte, decLen)
-					n, err = base64.StdEncoding.Decode(tempBuf, compVal)
-					if err == nil {
-						decodedVal = tempBuf[:n]
-					}
-				}
-				if err == nil {
-					if !s.opts.DisableTrie && s.automaton != nil {
-						searchMatches = s.automaton.Search(decodedVal, searchMatches)
-						decMatches := searchMatches
-						for _, m := range decMatches {
-							{
-								startIdx := m.Offset - len(m.Sig.Prefix) + 1
-								if startIdx > 0 {
-									prevChar := decodedVal[startIdx-1]
-									if (prevChar >= 'a' && prevChar <= 'z') || (prevChar >= 'A' && prevChar <= 'Z') || (prevChar >= '0' && prevChar <= '9') || prevChar == '_' {
-										continue
-									}
-								}
-							}
-							token := extractTokenFromOffset(decodedVal, m.Sig, m.Offset, isSource, isNetrc)
-							if token == "" {
-								continue
-							}
-							if !isPlausibleSecretToken(token, m.Sig.Prefix, m.Sig.ID, s.opts.MinSecretLength) {
-								continue
-							}
-							if m.Sig.Validator != nil && !m.Sig.Validator.MatchString(token) {
-								continue
-							}
-							if len(token) > 0 && token[0] == '%' && fmtVerbRE.MatchString(token) {
-								continue
-							}
-							if s.isAllowed(token) {
-								continue
-							}
-							decision := crenoxcontext.Real
-							if !s.opts.DisableContext {
-								decision = crenoxcontext.Classify(filePath, string(rawLine), token, m.Sig.ID)
-							}
-							if decision == crenoxcontext.Real {
+		if !s.opts.DisableTrie {
+			if hasSpace {
+				spaceCount := bytes.Count(targetStr, []byte{' '})
+				// Space counts of 11, 14, 17, 20, and 23 correspond strictly to
+				// 12, 15, 18, 21, and 24-word BIP-39 crypto wallet recovery phrases.
+				if spaceCount == 11 || spaceCount == 14 || spaceCount == 17 || spaceCount == 20 || spaceCount == 23 {
+					if isStrictBip39Mnemonic(string(targetStr)) {
+						if s.opts.DisableContext || s.opts.IncludeTests || !crenoxcontext.IsTestFilePath(normPath) {
+							tok := cleanToken(string(targetStr))
+							if !s.isAllowed(tok) {
 								newMatch := Finding{
 									FilePath:      filePath,
 									Line:          lineNum,
 									LineContent:   string(rawLine),
-									Token:         cleanToken(token),
-									Entropy:       entropy.Shannon([]byte(token)),
+									Token:         tok,
+									Entropy:       0,
 									DetectionTier: TierTrie,
-									SignatureID:   m.Sig.ID,
-									Description:   m.Sig.Description + " (Base64 Decoded)",
-									Severity:      m.Sig.Severity,
+									SignatureID:   "bip39-mnemonic",
+									Description:   "BIP-39 Crypto Recovery Seed",
+									Severity:      "CRITICAL",
 								}
-								if s.isDuplicateMatch(seenFindings, newMatch) {
-									continue
+								if !s.isDuplicateMatch(seenFindings, newMatch) {
+									findings = append(findings, newMatch)
 								}
-								findings = append(findings, newMatch)
 							}
 						}
+						prevLineTrim = append(prevLineTrim[:0], lineTrim...)
+						return
 					}
+				}
+			}
+
+			if s.automaton != nil {
+				hasMatches := s.processTrieMatches(lineTrim, rawLine, prevLineTrim, filePath, normPath, lineNum, isSource, isNetrc, "", &searchMatches, seenFindings, &findings)
+				if !hasMatches && cLen > 0 && cLen < vLen {
+					s.processTrieMatches(compVal, rawLine, prevLineTrim, filePath, normPath, lineNum, isSource, isNetrc, "", &searchMatches, seenFindings, &findings)
 				}
 			}
 		}
 
-		// isEntropyExcluded is now pre-calculated at the file level
+		// ── Single-Layer Base64 Decoding ─────────────────────────────────────
+		if cLen >= 20 && !s.opts.DisableTrie && s.automaton != nil {
+			if decodedVal, ok := decodeBase64Candidate(compVal, decBuf); ok {
+				s.processTrieMatches(decodedVal, rawLine, prevLineTrim, filePath, normPath, lineNum, false, false, " (Base64 Decoded)", &searchMatches, seenFindings, &findings)
+			}
+		}
 
-		if !s.opts.DisableEntropy && !isEntropyExcluded {
-			// Entropy tier runs when the value has no spaces (looks like a single
-			// dense token)
-			if !hasSpace {
-				if cLen >= s.opts.MinSecretLength {
-					threshold := s.opts.EntropyThreshold
-					if isAssignment {
-						var lhs []byte
-						if idx := bytes.Index(lineTrim, []byte(":=")); idx >= 0 {
-							lhs = lineTrim[:idx]
-						} else if idx := bytes.Index(lineTrim, []byte("=")); idx >= 0 {
-							lhs = lineTrim[:idx]
-						} else if idx := bytes.Index(lineTrim, []byte(":")); idx >= 0 {
-							lhs = lineTrim[:idx]
-						}
-						if len(lhs) > 0 {
-							if bytesContainsLower(lhs, "token") ||
-								bytesContainsLower(lhs, "secret") ||
-								bytesContainsLower(lhs, "password") ||
-								bytesContainsLower(lhs, "passwd") ||
-								bytesContainsLower(lhs, "pass") ||
-								bytesContainsLower(lhs, "pwd") ||
-								bytesContainsLower(lhs, "auth") ||
-								bytesContainsLower(lhs, "credential") ||
-								bytesContainsLower(lhs, "api_key") ||
-								bytesContainsLower(lhs, "apikey") ||
-								bytesContainsLower(lhs, "secret_key") ||
-								bytesContainsLower(lhs, "secretkey") ||
-								bytesContainsLower(lhs, "private_key") ||
-								bytesContainsLower(lhs, "privatekey") ||
-								bytesContainsLower(lhs, "access_key") ||
-								bytesContainsLower(lhs, "accesskey") ||
-								bytesContainsLower(lhs, "auth_key") ||
-								bytesContainsLower(lhs, "authkey") ||
-								bytesContainsLower(lhs, "app_key") ||
-								bytesContainsLower(lhs, "appkey") ||
-								bytesContainsLower(lhs, "master_key") ||
-								bytesContainsLower(lhs, "masterkey") {
-								threshold = 4.0
-							}
+		// ── Tier 2: Shannon Entropy Analysis ─────────────────────────────────
+		if !s.opts.DisableEntropy && !isAlwaysEntropyExcluded && (!isNonAssignEntropyExcluded || isAssignment) {
+			if !hasSpace && cLen >= s.opts.MinSecretLength {
+				threshold := s.opts.EntropyThreshold
+				isCredLHS := false
+				if isAssignment {
+					var lhs []byte
+					if idx := bytes.Index(lineTrim, []byte(":=")); idx >= 0 {
+						lhs = lineTrim[:idx]
+					} else if idx := bytes.Index(lineTrim, []byte("=")); idx >= 0 {
+						lhs = lineTrim[:idx]
+					} else if idx := bytes.Index(lineTrim, []byte(":")); idx >= 0 {
+						lhs = lineTrim[:idx]
+					}
+					if len(lhs) > 0 && isCredentialLHS(lhs) {
+						isCredLHS = true
+						if threshold == 4.5 {
+							threshold = 4.0
 						}
 					}
-					hits := entropy.Analyze(compVal, threshold, s.opts.MinSecretLength)
-					for i := range hits {
-						h := &hits[i]
-						idx := strings.Index(h.Token, "=")
-						if idx != -1 && idx < len(h.Token)-2 {
-							h.Token = h.Token[idx+1:]
-						}
-						if s.isAllowed(h.Token) {
-							continue
-						}
-						if !isPlausibleSecretToken(h.Token, "", "high-entropy-"+h.Kind, s.opts.MinSecretLength) {
-							continue
-						}
-						// In source code files with no assignment context, base64 entropy hits
-						// almost always come from type names, byte-sequence docs, or generated
-						// constants — not real secrets. Require an actual assignment (val != nil).
-						if isSource && !isAssignment && h.Kind == "base64" {
-							continue
-						}
-						decision := crenoxcontext.Real
-						if !s.opts.DisableContext {
-							decision = crenoxcontext.Classify(filePath, string(rawLine), h.Token, h.Kind)
-							if decision == crenoxcontext.Real {
-								decision = crenoxcontext.ClassifyWithPrev(filePath, string(rawLine), string(prevLineTrim), h.Token, h.Kind)
-							}
-						}
+				}
+				hits := entropy.Analyze(compVal, threshold, s.opts.MinSecretLength)
+				for i := range hits {
+					h := &hits[i]
+					idx := strings.Index(h.Token, "=")
+					if idx != -1 && idx < len(h.Token)-2 {
+						h.Token = h.Token[idx+1:]
+					}
+					if s.isAllowed(h.Token) {
+						continue
+					}
+					if !isPlausibleSecretToken(h.Token, "", "high-entropy-"+h.Kind, s.opts.MinSecretLength) {
+						continue
+					}
+					if isSource && !isAssignment && h.Kind == "base64" {
+						continue
+					}
+					decision := crenoxcontext.Real
+					if !s.opts.DisableContext {
+						ctxOpts := crenoxcontext.Options{IncludeTests: s.opts.IncludeTests}
+						decision = crenoxcontext.ClassifyWithOptions(normPath, string(rawLine), h.Token, h.Kind, ctxOpts)
 						if decision == crenoxcontext.Real {
-							var e float64
-							expectedThresh := threshold
-							if h.Kind == "hex" {
-								expectedThresh = threshold * (4.0 / 6.0)
-								if expectedThresh < 3.0 {
-									expectedThresh = 3.0
-								}
-							}
-							e = entropy.Shannon([]byte(h.Token))
-							if e < expectedThresh {
-								continue
-							}
-							h.Entropy = e
-
-							idx := bytes.Index(rawLine, []byte(h.Token))
-							if idx > 0 && rawLine[idx-1] == '@' {
-								continue
-							}
-							// Skip SHA-256 / OCI container digest lines (e.g. sha256:<hex>)
-							if h.Kind == "hex" && bytesContainsLower(rawLine, "sha256:") {
-								continue
-							}
-							// Skip hashes of length 40 or 64 that appear in code/configuration lines
-							// containing metadata keywords (e.g. git commit SHAs, file checksums).
-							if h.Kind == "hex" && (len(h.Token) == 40 || len(h.Token) == 64) {
-								if bytesContainsLower(rawLine, "hash") || bytesContainsLower(rawLine, "sha") ||
-									bytesContainsLower(rawLine, "digest") || bytesContainsLower(rawLine, "commit") ||
-									bytesContainsLower(rawLine, "parent") || bytesContainsLower(rawLine, "rev") ||
-									bytesContainsLower(rawLine, "fingerprint") || bytesContainsLower(rawLine, "checksum") ||
-									bytesContainsLower(rawLine, "manifest") {
-									continue
-								}
-							}
-							// Skip OAuth client IDs / App IDs from being flagged as hex entropy secrets.
-							if h.Kind == "hex" {
-								if bytesContainsLower(rawLine, "client_id") || bytesContainsLower(rawLine, "client-id") ||
-									bytesContainsLower(rawLine, "clientid") || bytesContainsLower(rawLine, "appid") ||
-									bytesContainsLower(rawLine, "app_id") {
-									continue
-								}
-							}
-							// Skip checksum verification lines in Dockerfiles/shell scripts
-							// (e.g. "echo '<hash>  file' | sha256sum -c" or "--sha256 <hash>")
-							if h.Kind == "hex" {
-								if bytesContainsLower(rawLine, "sha256sum") || bytesContainsLower(rawLine, "sha512sum") ||
-									bytesContainsLower(rawLine, "--sha256") || bytesContainsLower(rawLine, "--checksum") ||
-									bytesContainsLower(rawLine, "checksum:") || bytesContainsLower(rawLine, "integrity:") {
-									continue
-								}
-							}
-							// Skip explicit programmatic hex decode constants (e.g. hex.DecodeString("..."))
-							if h.Kind == "hex" && (bytes.Contains(rawLine, []byte("hex.DecodeString(")) || bytes.Contains(rawLine, []byte("hex.Decode("))) {
-								continue
-							}
-							// Skip base64 tokens containing dots: real base64 never includes dots,
-							// but Go/C qualified names like ssa.OpARM64LoweredAtomicExchange32 do.
-							if h.Kind == "base64" && strings.IndexByte(h.Token, '.') != -1 {
-								continue
-							}
-							// Skip CamelCase identifiers (Go/Java type/method names).
-							// Requires BOTH uppercase letters AND 4+ consecutive lowercase:
-							// pure-lowercase secrets (e.g. "supersecretpassword") are preserved.
-							if h.Kind == "base64" {
-								// Only apply CamelCase class/method checks to tokens that are
-								// pure identifiers (contain only letters, dots, and underscores).
-								// If the token contains digits, +, /, or =, it is highly likely
-								// to be a real base64 secret rather than a code identifier.
-								// isPureIdent: only letters, dots, underscores — no digits.
-								// Real base64 secrets containing digits are NOT code identifiers.
-								isPureIdent := true
-								for _, c := range h.Token {
-									if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '_') {
-										isPureIdent = false
-										break
-									}
-								}
-								if isPureIdent {
-									hasUpper := false
-									for _, c := range h.Token {
-										if c >= 'A' && c <= 'Z' {
-											hasUpper = true
-											break
-										}
-									}
-									if hasUpper {
-										maxLower, cur := 0, 0
-										for _, c := range h.Token {
-											if c >= 'a' && c <= 'z' {
-												cur++
-												if cur > maxLower {
-													maxLower = cur
-												}
-											} else {
-												cur = 0
-											}
-										}
-										if maxLower >= 4 {
-											continue
-										}
-									}
-								}
-							}
-							// Skip pure-decimal integer constants (e.g. math.MaxUint = 18446744073709551615)
-							if h.Kind == "hex" {
-								onlyDecimal := true
-								for _, c := range h.Token {
-									if c < '0' || c > '9' {
-										onlyDecimal = false
-										break
-									}
-								}
-								if onlyDecimal {
-									continue
-								}
-							}
-							// Skip Linux kernel sysfs documentation paths (/sys/bus/..., /sys/class/...)
-							if bytes.HasPrefix(compVal, []byte("/sys/")) {
-								continue
-							}
-							// Skip JSON schema $ref paths and operationId strings (OpenAPI specs)
-							if bytes.Contains(rawLine, []byte(`"$ref":`)) || bytes.Contains(rawLine, []byte(`"operationId":`)) {
-								continue
-							}
-							// Skip cryptographic signature/digest/checksum/fingerprint JSON fields
-							if h.Kind == "hex" {
-								if bytesContainsLower(rawLine, `"signature":`) || bytesContainsLower(rawLine, `"digest":`) ||
-									bytesContainsLower(rawLine, `"checksum":`) || bytesContainsLower(rawLine, `"fingerprint":`) {
-									continue
-								}
-							}
-							newMatch := Finding{
-								FilePath:      filePath,
-								Line:          lineNum,
-								LineContent:   string(rawLine),
-								Token:         cleanToken(h.Token), // crenox:ignore
-								Entropy:       h.Entropy,
-								DetectionTier: TierEntropy,
-								SignatureID:   fmt.Sprintf("high-entropy-%s", h.Kind),
-								Description:   fmt.Sprintf("High-entropy %s string (entropy=%.2f)", strings.ToUpper(h.Kind), h.Entropy),
-								Severity:      entropySeverity(h.Entropy),
-							}
-							if s.isDuplicateMatch(seenFindings, newMatch) {
-								continue
-							}
-							alreadyCovered := false
-							for _, existing := range findings {
-								if existing.Line == newMatch.Line && existing.DetectionTier == TierTrie {
-									if existing.Token == newMatch.Token || strings.Contains(existing.Token, newMatch.Token) || strings.Contains(newMatch.Token, existing.Token) {
-										alreadyCovered = true
-										break
-									}
-								}
-							}
-							if alreadyCovered {
-								continue
-							}
-							findings = append(findings, newMatch)
+							decision = crenoxcontext.ClassifyWithPrev(normPath, string(rawLine), string(prevLineTrim), h.Token, h.Kind)
 						}
 					}
+					if decision != crenoxcontext.Real {
+						continue
+					}
+					expectedThresh := threshold
+					if h.Kind == "hex" {
+						expectedThresh = threshold * (4.0 / 6.0)
+						if expectedThresh < 3.0 {
+							expectedThresh = 3.0
+						}
+					}
+					e := entropy.Shannon([]byte(h.Token))
+					if e < expectedThresh {
+						continue
+					}
+					h.Entropy = e
+
+					if shouldFilterEntropyHit(rawLine, compVal, h, isCredLHS) {
+						continue
+					}
+
+					newMatch := Finding{
+						FilePath:      filePath,
+						Line:          lineNum,
+						LineContent:   string(rawLine),
+						Token:         cleanToken(h.Token), // crenox:ignore
+						Entropy:       h.Entropy,
+						DetectionTier: TierEntropy,
+						SignatureID:   fmt.Sprintf("high-entropy-%s", h.Kind),
+						Description:   fmt.Sprintf("High-entropy %s string (entropy=%.2f)", strings.ToUpper(h.Kind), h.Entropy),
+						Severity:      entropySeverity(h.Entropy),
+					}
+					if s.isDuplicateMatch(seenFindings, newMatch) || isCoveredByTier1(findings, newMatch) {
+						continue
+					}
+					findings = append(findings, newMatch)
 				}
 			}
 		}
 
-		// ── Log-line heuristic: Bearer / Token: / auth: indicators ────────────
-		// For lines that look like structured log output with an explicit auth
-		// keyword, run entropy on each whitespace-delimited token. This catches
-		// Base64-encoded credentials in log files without relaxing the global parser.
+		// ── Log-line heuristic: Bearer / Authorization: indicators ────────────
 		if !s.opts.DisableEntropy && isLogIndicator(lineTrim) {
+			logThresh := s.opts.EntropyThreshold
+			if logThresh <= 0 {
+				logThresh = 4.5
+			}
 			startTok := 0
 			for i := 0; i <= len(lineTrim); i++ {
 				if i == len(lineTrim) || lineTrim[i] == ' ' || lineTrim[i] == '\t' || lineTrim[i] == '\n' || lineTrim[i] == '\r' {
@@ -952,58 +548,46 @@ func (s *Scanner) ScanReader(filePath string, r io.Reader) []Finding {
 						tok := lineTrim[startTok:i]
 						if len(tok) >= s.opts.MinSecretLength {
 							tokStr := cleanTokenBytes(tok)
-							// Require token to be at least 20 chars for log-line auth context detection
-				// to prevent short variable names from being flagged.
-				if len(tokStr) >= 20 && len(tokStr) >= s.opts.MinSecretLength {
-								hits := entropy.Analyze(tokStr, 4.5, s.opts.MinSecretLength)
+							if len(tokStr) >= 20 && len(tokStr) >= s.opts.MinSecretLength {
+								hits := entropy.Analyze(tokStr, logThresh, s.opts.MinSecretLength)
 								for _, h := range hits {
 									if s.isAllowed(h.Token) {
 										continue
 									}
 									decision := crenoxcontext.Real
 									if !s.opts.DisableContext {
-										decision = crenoxcontext.Classify(filePath, string(rawLine), h.Token, h.Kind)
+										ctxOpts := crenoxcontext.Options{IncludeTests: s.opts.IncludeTests}
+										decision = crenoxcontext.ClassifyWithOptions(normPath, string(rawLine), h.Token, h.Kind, ctxOpts)
 									}
-									if decision == crenoxcontext.Real {
-										var e float64
-										expectedThresh := 4.5
-										if h.Kind == "hex" {
-											expectedThresh = 4.5 * (4.0 / 6.0)
-											if expectedThresh < 3.0 {
-												expectedThresh = 3.0
-											}
+									if decision != crenoxcontext.Real {
+										continue
+									}
+									expectedThresh := logThresh
+									if h.Kind == "hex" {
+										expectedThresh = logThresh * (4.0 / 6.0)
+										if expectedThresh < 3.0 {
+											expectedThresh = 3.0
 										}
-										e = entropy.Shannon([]byte(h.Token))
-										if e < expectedThresh {
-											continue
-										}
-										h.Entropy = e
-										
-										newMatch := Finding{
-											FilePath:      filePath,
-											Line:          lineNum,
-											LineContent:   string(rawLine),
-											Token:         cleanToken(h.Token), // crenox:ignore
-											Entropy:       h.Entropy,
-											DetectionTier: TierEntropy,
-											SignatureID:   fmt.Sprintf("log-high-entropy-%s", h.Kind),
-											Description:   fmt.Sprintf("High-entropy %s in log auth context (entropy=%.2f)", strings.ToUpper(h.Kind), h.Entropy),
-											Severity:      entropySeverity(h.Entropy),
-										}
-										if !s.isDuplicateMatch(seenFindings, newMatch) {
-											alreadyCovered := false
-											for _, existing := range findings {
-												if existing.Line == newMatch.Line && existing.DetectionTier == TierTrie {
-													if existing.Token == newMatch.Token || strings.Contains(existing.Token, newMatch.Token) || strings.Contains(newMatch.Token, existing.Token) {
-														alreadyCovered = true
-														break
-													}
-												}
-											}
-											if !alreadyCovered {
-												findings = append(findings, newMatch)
-											}
-										}
+									}
+									e := entropy.Shannon([]byte(h.Token))
+									if e < expectedThresh {
+										continue
+									}
+									h.Entropy = e
+
+									newMatch := Finding{
+										FilePath:      filePath,
+										Line:          lineNum,
+										LineContent:   string(rawLine),
+										Token:         cleanToken(h.Token), // crenox:ignore
+										Entropy:       h.Entropy,
+										DetectionTier: TierEntropy,
+										SignatureID:   fmt.Sprintf("log-high-entropy-%s", h.Kind),
+										Description:   fmt.Sprintf("High-entropy %s in log auth context (entropy=%.2f)", strings.ToUpper(h.Kind), h.Entropy),
+										Severity:      entropySeverity(h.Entropy),
+									}
+									if !s.isDuplicateMatch(seenFindings, newMatch) && !isCoveredByTier1(findings, newMatch) {
+										findings = append(findings, newMatch)
 									}
 								}
 							}
@@ -1013,10 +597,101 @@ func (s *Scanner) ScanReader(filePath string, r io.Reader) []Finding {
 				}
 			}
 		}
-		// Update prevLineTrim for the next iteration (multiline macro context)
+
 		prevLineTrim = append(prevLineTrim[:0], lineTrim...)
+	}
+
+	var leftover []byte
+	var mergeBuf []byte
+	skippingOversized := false
+	emptyReads := 0
+
+	for {
+		n, err := r.Read(buf)
+		if err != nil && err != io.EOF {
+			return nil, err
 		}
-		if err != nil {
+		if n == 0 && err == nil {
+			emptyReads++
+			if emptyReads > 100 {
+				return nil, io.ErrNoProgress
+			}
+			continue
+		}
+		emptyReads = 0
+
+		if n > 0 {
+			chunk := buf[:n]
+
+			if skippingOversized {
+				nl := bytes.IndexByte(chunk, '\n')
+				if nl == -1 {
+					chunk = nil
+				} else {
+					lineNum++
+					skipNextLine = false
+					prevLineTrim = prevLineTrim[:0]
+					skippingOversized = false
+					chunk = chunk[nl+1:]
+				}
+			} else if len(leftover) > 0 {
+				nl := bytes.IndexByte(chunk, '\n')
+				if nl == -1 {
+					if len(leftover)+len(chunk) > maxScanLineLen {
+						leftover = leftover[:0]
+						skippingOversized = true
+					} else {
+						leftover = append(leftover, chunk...)
+					}
+					chunk = nil
+				} else {
+					if len(leftover)+nl <= maxScanLineLen {
+						needed := len(leftover) + nl
+						if needed > len(mergeBuf) {
+							mergeBuf = make([]byte, needed)
+						}
+						copy(mergeBuf, leftover)
+						copy(mergeBuf[len(leftover):], chunk[:nl])
+						lineNum++
+						processLine(mergeBuf[:needed])
+					} else {
+						lineNum++
+						skipNextLine = false
+						prevLineTrim = prevLineTrim[:0]
+					}
+					leftover = leftover[:0]
+					chunk = chunk[nl+1:]
+				}
+			}
+
+			for len(chunk) > 0 {
+				nl := bytes.IndexByte(chunk, '\n')
+				if nl == -1 {
+					if len(chunk) > maxScanLineLen {
+						skippingOversized = true
+						leftover = leftover[:0]
+					} else {
+						leftover = append(leftover, chunk...)
+					}
+					break
+				}
+				lineNum++
+				if nl <= maxScanLineLen {
+					processLine(chunk[:nl])
+				} else {
+					skipNextLine = false
+					prevLineTrim = prevLineTrim[:0]
+				}
+				chunk = chunk[nl+1:]
+			}
+		}
+
+		if err == io.EOF {
+			if !skippingOversized && len(leftover) > 0 {
+				lineNum++
+				processLine(leftover)
+				leftover = leftover[:0]
+			}
 			break
 		}
 	}
@@ -1037,21 +712,14 @@ func (s *Scanner) ScanReader(filePath string, r io.Reader) []Finding {
 	if len(s.opts.AllowlistPatterns) > 0 {
 		filtered := findings[:0]
 		for _, f := range findings {
-			allowed := false
-			for _, pat := range s.opts.AllowlistPatterns {
-				if matched, err := filepath.Match(pat, f.Token); (err == nil && matched) || f.Token == pat {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
+			if !s.isAllowed(f.Token) {
 				filtered = append(filtered, f)
 			}
 		}
 		findings = filtered
 	}
 
-	return aggregateBlobs(findings)
+	return aggregateBlobs(findings), nil
 }
 
 // IsBinary performs a fast binary-file check by scanning the first 8 KB of
@@ -1361,125 +1029,585 @@ func allQuotedLiterals(s []byte) []byte {
 	return bytes.Join(parts, []byte(" "))
 }
 
-func extractTokenFromOffset(val []byte, sig *trie.Signature, offset int, isSourceFile bool, isNetrc bool) string {
-	prefix := sig.Prefix
-	start := offset - len(prefix) + 1
-	if start < 0 || offset >= len(val) {
-		return ""
+// ── Pipeline helpers ────────────────────────────────────────────────────────
+
+func (s *Scanner) processTrieMatches(
+	scanBuf, rawLine, prevLineTrim []byte,
+	filePath, normPath string,
+	lineNum int,
+	isSourceArg, isNetrcArg bool,
+	descSuffix string,
+	searchMatches *[]trie.Match,
+	seenFindings map[string]bool,
+	findings *[]Finding,
+) bool {
+	*searchMatches = s.automaton.Search(scanBuf, *searchMatches)
+	matches := *searchMatches
+	for _, m := range matches {
+		if !isValidMatchBoundary(scanBuf, m) {
+			continue
+		}
+		token, isQuoted := extractTokenFromOffset(scanBuf, m.Sig, m.Offset, isSourceArg, isNetrcArg)
+		if token == "" {
+			continue
+		}
+		if !isPlausibleSecretTokenWithQuote(token, m.Sig.Prefix, m.Sig.ID, s.opts.MinSecretLength, isQuoted) {
+			continue
+		}
+		if m.Sig.Validator != nil && !m.Sig.Validator.MatchString(token) {
+			continue
+		}
+		if len(token) > 0 && token[0] == '%' && fmtVerbRE.MatchString(token) {
+			continue
+		}
+		decision := crenoxcontext.Real
+		if !s.opts.DisableContext {
+			ctxOpts := crenoxcontext.Options{
+				IncludeTests: s.opts.IncludeTests,
+				Severity:     m.Sig.Severity,
+			}
+			decision = crenoxcontext.ClassifyWithOptions(normPath, string(rawLine), token, m.Sig.ID, ctxOpts)
+			if decision == crenoxcontext.Real {
+				decision = crenoxcontext.ClassifyWithPrev(normPath, string(rawLine), string(prevLineTrim), token, m.Sig.ID)
+			}
+		}
+		if decision != crenoxcontext.Real {
+			continue
+		}
+		if s.isAllowed(token) {
+			continue
+		}
+		finalTok := token
+		if !(isQuoted && strings.HasPrefix(m.Sig.ID, "generic-")) {
+			finalTok = cleanToken(token)
+		}
+		newMatch := Finding{
+			FilePath:      filePath,
+			Line:          lineNum,
+			LineContent:   string(rawLine),
+			Token:         finalTok,
+			Entropy:       entropy.Shannon([]byte(token)),
+			DetectionTier: TierTrie,
+			SignatureID:   m.Sig.ID,
+			Description:   m.Sig.Description + descSuffix,
+			Severity:      m.Sig.Severity,
+		}
+		s.mergeTrieFinding(seenFindings, findings, newMatch)
+	}
+	return len(matches) > 0
+}
+
+func (s *Scanner) mergeTrieFinding(seenFindings map[string]bool, findings *[]Finding, newMatch Finding) {
+	newIsGeneric := strings.HasPrefix(newMatch.SignatureID, "generic-")
+	for idx, existing := range *findings {
+		if existing.Line != newMatch.Line {
+			continue
+		}
+		existingIsGeneric := strings.HasPrefix(existing.SignatureID, "generic-")
+		if existing.Token == newMatch.Token {
+			if existing.DetectionTier == TierEntropy && newMatch.DetectionTier == TierTrie {
+				(*findings)[idx] = newMatch
+				return
+			}
+			if existing.DetectionTier == TierTrie && newMatch.DetectionTier == TierEntropy {
+				return
+			}
+			if existingIsGeneric && !newIsGeneric {
+				(*findings)[idx] = newMatch
+				return
+			}
+			if !existingIsGeneric && newIsGeneric {
+				return
+			}
+			if severityWeight(newMatch.Severity) > severityWeight(existing.Severity) {
+				(*findings)[idx] = newMatch
+				return
+			}
+			if severityWeight(newMatch.Severity) == severityWeight(existing.Severity) && len(newMatch.Token) < len(existing.Token) {
+				(*findings)[idx] = newMatch
+				return
+			}
+			return
+		}
+		if existing.DetectionTier == TierTrie && (strings.Contains(existing.Token, newMatch.Token) || strings.Contains(newMatch.Token, existing.Token)) {
+			if existingIsGeneric && !newIsGeneric {
+				(*findings)[idx] = newMatch
+				seenFindings[strconv.Itoa(newMatch.Line)+"::"+newMatch.Token] = true
+				return
+			}
+			if !existingIsGeneric && newIsGeneric {
+				return
+			}
+		}
+	}
+	if s.isDuplicateMatch(seenFindings, newMatch) {
+		return
+	}
+	*findings = append(*findings, newMatch)
+}
+
+func isValidMatchBoundary(buf []byte, m trie.Match) bool {
+	if len(m.Sig.Prefix) == 0 || m.Sig.Prefix[0] == '_' {
+		return true
+	}
+	startIdx := m.Offset - len(m.Sig.Prefix) + 1
+	if startIdx <= 0 {
+		return true
+	}
+	prevChar := buf[startIdx-1]
+	isIdentPrev := (prevChar >= 'a' && prevChar <= 'z') || (prevChar >= 'A' && prevChar <= 'Z') || (prevChar >= '0' && prevChar <= '9') || prevChar == '_'
+	if !isIdentPrev {
+		return true
+	}
+	// Allow generic-* assignment rules to match after '_' (snake_case) or
+	// camelCase transitions (e.g. db_password, dbPassword, clientSecret).
+	if m.Sig.IsAssignmentOrKeyword && strings.HasPrefix(m.Sig.ID, "generic-") {
+		if prevChar == '_' {
+			return true
+		}
+		firstChar := buf[startIdx]
+		if ((prevChar >= 'a' && prevChar <= 'z') || (prevChar >= '0' && prevChar <= '9')) && (firstChar >= 'A' && firstChar <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeBase64Candidate(compVal []byte, decBuf []byte) ([]byte, bool) {
+	if len(compVal) < 20 || len(compVal)%4 == 1 {
+		return nil, false
+	}
+	hasStd := false
+	hasURL := false
+	hasPad := false
+	for i, b := range compVal {
+		switch {
+		case (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'):
+		case b == '+' || b == '/':
+			if hasPad {
+				return nil, false
+			}
+			hasStd = true
+		case b == '-' || b == '_':
+			if hasPad {
+				return nil, false
+			}
+			hasURL = true
+		case b == '=':
+			if i < len(compVal)-2 {
+				return nil, false
+			}
+			hasPad = true
+		default:
+			return nil, false
+		}
+	}
+	if hasStd && hasURL {
+		return nil, false
 	}
 
-	var after []byte
-	if sig.IsAssignmentOrKeyword && !strings.HasSuffix(sig.Prefix, "=") && !strings.HasSuffix(sig.Prefix, ":") {
-		after = val[offset+1:]
-		i := 0
-		for i < len(after) {
-			b := after[i]
-			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
-				i++
-			} else {
+	var enc *base64.Encoding
+	if hasURL {
+		if hasPad {
+			enc = base64.URLEncoding
+		} else {
+			enc = base64.RawURLEncoding
+		}
+	} else {
+		if hasPad {
+			enc = base64.StdEncoding
+		} else {
+			enc = base64.RawStdEncoding
+		}
+	}
+
+	decLen := enc.DecodedLen(len(compVal))
+	var dst []byte
+	if decLen <= len(decBuf) {
+		dst = decBuf[:decLen]
+	} else {
+		dst = make([]byte, decLen)
+	}
+	n, err := enc.Decode(dst, compVal)
+	if err != nil || n == 0 {
+		return nil, false
+	}
+	return dst[:n], true
+}
+
+func isCredentialLHS(lhs []byte) bool {
+	return bytesContainsLower(lhs, "token") ||
+		bytesContainsLower(lhs, "secret") ||
+		bytesContainsLower(lhs, "password") ||
+		bytesContainsLower(lhs, "passwd") ||
+		bytesContainsLower(lhs, "pass") ||
+		bytesContainsLower(lhs, "pwd") ||
+		bytesContainsLower(lhs, "auth") ||
+		bytesContainsLower(lhs, "credential") ||
+		bytesContainsLower(lhs, "api_key") ||
+		bytesContainsLower(lhs, "apikey") ||
+		bytesContainsLower(lhs, "secret_key") ||
+		bytesContainsLower(lhs, "secretkey") ||
+		bytesContainsLower(lhs, "private_key") ||
+		bytesContainsLower(lhs, "privatekey") ||
+		bytesContainsLower(lhs, "access_key") ||
+		bytesContainsLower(lhs, "accesskey") ||
+		bytesContainsLower(lhs, "auth_key") ||
+		bytesContainsLower(lhs, "authkey") ||
+		bytesContainsLower(lhs, "app_key") ||
+		bytesContainsLower(lhs, "appkey") ||
+		bytesContainsLower(lhs, "master_key") ||
+		bytesContainsLower(lhs, "masterkey")
+}
+
+func shouldFilterEntropyHit(rawLine, compVal []byte, h *entropy.EntropyHit, isCredLHS bool) bool {
+	idx := bytes.Index(rawLine, []byte(h.Token))
+	if idx > 0 && rawLine[idx-1] == '@' {
+		return true
+	}
+	if h.Kind == "hex" && bytesContainsLower(rawLine, "sha256:") {
+		return true
+	}
+	if h.Kind == "hex" && (len(h.Token) == 40 || len(h.Token) == 64) {
+		if bytesContainsLower(rawLine, "hash") || bytesContainsLower(rawLine, "sha") ||
+			bytesContainsLower(rawLine, "digest") || bytesContainsLower(rawLine, "commit") ||
+			bytesContainsLower(rawLine, "parent") || bytesContainsLower(rawLine, "rev") ||
+			bytesContainsLower(rawLine, "fingerprint") || bytesContainsLower(rawLine, "checksum") ||
+			bytesContainsLower(rawLine, "manifest") {
+			return true
+		}
+	}
+	if h.Kind == "hex" {
+		if bytesContainsLower(rawLine, "client_id") || bytesContainsLower(rawLine, "client-id") ||
+			bytesContainsLower(rawLine, "clientid") || bytesContainsLower(rawLine, "appid") ||
+			bytesContainsLower(rawLine, "app_id") {
+			return true
+		}
+		if bytesContainsLower(rawLine, "sha256sum") || bytesContainsLower(rawLine, "sha512sum") ||
+			bytesContainsLower(rawLine, "--sha256") || bytesContainsLower(rawLine, "--checksum") ||
+			bytesContainsLower(rawLine, "checksum:") || bytesContainsLower(rawLine, "integrity:") {
+			return true
+		}
+		if bytes.Contains(rawLine, []byte("hex.DecodeString(")) || bytes.Contains(rawLine, []byte("hex.Decode(")) {
+			return true
+		}
+		onlyDecimal := true
+		for _, c := range h.Token {
+			if c < '0' || c > '9' {
+				onlyDecimal = false
 				break
 			}
 		}
-		after = bytes.TrimSpace(after[i:])
-	} else {
-		after = bytes.TrimSpace(val[start:])
+		if onlyDecimal {
+			return true
+		}
+		if bytesContainsLower(rawLine, `"signature":`) || bytesContainsLower(rawLine, `"digest":`) ||
+			bytesContainsLower(rawLine, `"checksum":`) || bytesContainsLower(rawLine, `"fingerprint":`) {
+			return true
+		}
+	}
+	if h.Kind == "base64" {
+		if strings.IndexByte(h.Token, '.') != -1 {
+			return true
+		}
+		if !isCredLHS {
+			isPureIdent := true
+			hasUpper := false
+			for _, c := range h.Token {
+				if c >= 'A' && c <= 'Z' {
+					hasUpper = true
+				} else if !((c >= 'a' && c <= 'z') || c == '.' || c == '_') {
+					isPureIdent = false
+					break
+				}
+			}
+			if isPureIdent && hasUpper {
+				maxLower, cur := 0, 0
+				for _, c := range h.Token {
+					if c >= 'a' && c <= 'z' {
+						cur++
+						if cur > maxLower {
+							maxLower = cur
+						}
+					} else {
+						cur = 0
+					}
+				}
+				if maxLower >= 4 {
+					return true
+				}
+			}
+		}
+	}
+	if bytes.HasPrefix(compVal, []byte("/sys/")) {
+		return true
+	}
+	if bytes.Contains(rawLine, []byte(`"$ref":`)) || bytes.Contains(rawLine, []byte(`"operationId":`)) {
+		return true
+	}
+	return false
+}
+
+func isCoveredByTier1(findings []Finding, newMatch Finding) bool {
+	for _, existing := range findings {
+		if existing.Line == newMatch.Line && existing.DetectionTier == TierTrie {
+			if existing.Token == newMatch.Token || strings.Contains(existing.Token, newMatch.Token) || strings.Contains(newMatch.Token, existing.Token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGenericPasswordSig(sigID string) bool {
+	return sigID == "generic-password-key" ||
+		strings.Contains(sigID, "password") ||
+		strings.HasPrefix(sigID, "generic-pass-") ||
+		strings.HasPrefix(sigID, "generic-pwd-")
+}
+
+func findClosingQuote(b []byte, quoteCh byte) int {
+	for i := 0; i < len(b); i++ {
+		if b[i] == quoteCh {
+			bs := 0
+			for j := i - 1; j >= 0 && b[j] == '\\'; j-- {
+				bs++
+			}
+			if bs%2 == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func extractBearerToken(val []byte, start, offset int) (string, bool) {
+	inQuote := false
+	var quoteCh byte
+	for i := 0; i < start; i++ {
+		b := val[i]
+		if inQuote {
+			if b == quoteCh {
+				bs := 0
+				for j := i - 1; j >= 0 && val[j] == '\\'; j-- {
+					bs++
+				}
+				if bs%2 == 0 {
+					inQuote = false
+				}
+			}
+		} else if b == '"' || b == '\'' || b == '`' {
+			inQuote = true
+			quoteCh = b
+		}
 	}
 
-	// If it is a generic keyword assignment in a source file, the value must be quoted.
-	// That is, the first non-whitespace character after the assignment operator (= or :) must be a quote.
-	if sig.IsAssignmentOrKeyword && isSourceFile && strings.HasPrefix(sig.ID, "generic-") {
-		idx := bytes.IndexAny(after, "=:")
-		if idx != -1 && idx+1 < len(after) {
-			trimmed := bytes.TrimLeft(after[idx+1:], " \t\r\n")
-			if len(trimmed) > 0 {
-				firstChar := trimmed[0]
-				if firstChar != '"' && firstChar != '\'' && firstChar != '`' {
-					return "" // Not a quoted string literal in a source file!
-				}
-			} else {
-				return ""
+	if !inQuote && !bytesContainsLower(val[:start], "auth") {
+		return "", false
+	}
+
+	after := bytes.TrimLeft(val[offset+1:], " \t")
+	if len(after) == 0 {
+		return "", false
+	}
+
+	if inQuote {
+		if endIdx := findClosingQuote(after, quoteCh); endIdx >= 0 {
+			after = after[:endIdx]
+		}
+		for i, b := range after {
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				after = after[:i]
+				break
+			}
+		}
+		after = bytes.TrimSpace(after)
+		if len(after) == 0 {
+			return "", false
+		}
+		return string(after), true
+	}
+
+	for i, b := range after {
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '"' || b == '\'' || b == '`' {
+			after = after[:i]
+			break
+		}
+	}
+	after = bytes.TrimRight(after, ",;")
+	after = bytes.TrimSpace(after)
+	if len(after) == 0 {
+		return "", false
+	}
+	return string(after), false
+}
+
+func extractTokenFromOffset(val []byte, sig *trie.Signature, offset int, isSourceFile bool, isNetrc bool) (string, bool) {
+	prefix := sig.Prefix
+	start := offset - len(prefix) + 1
+	if start < 0 || offset >= len(val) {
+		return "", false
+	}
+
+	if sig.ID == "bearer-token" {
+		return extractBearerToken(val, start, offset)
+	}
+
+	var after []byte
+	if sig.IsAssignmentOrKeyword {
+		if strings.HasSuffix(sig.Prefix, "=") || strings.HasSuffix(sig.Prefix, ":") {
+			after = bytes.TrimSpace(val[offset+1:])
+			if strings.HasSuffix(sig.Prefix, "=") && len(after) > 0 && after[0] == '=' {
+				return "", false
 			}
 		} else {
-			return ""
+			after = val[offset+1:]
+			i := 0
+			for i < len(after) {
+				b := after[i]
+				if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+					i++
+				} else {
+					break
+				}
+			}
+			after = bytes.TrimSpace(after[i:])
+
+			// Handle quoted keys/labels like `"password": "secret"`, `'api_key' => 'secret'`,
+			// or Markdown backticked rule names like `` `authorization:` `` and `` `AUTH_KEY`, `SECURE_AUTH_KEY` ``.
+			if start > 0 && (val[start-1] == '"' || val[start-1] == '\'' || val[start-1] == '`') {
+				openQ := val[start-1]
+				if len(after) > 0 && after[0] == openQ {
+					rest := bytes.TrimLeft(after[1:], " \t")
+					if len(rest) > 0 && (rest[0] == ':' || rest[0] == '=' || (!strings.HasPrefix(sig.ID, "generic-") && !strings.HasPrefix(sig.ID, "wordpress-") && rest[0] == ',')) {
+						after = rest
+					} else if strings.HasPrefix(sig.ID, "generic-") || strings.HasPrefix(sig.ID, "wordpress-") {
+						return "", false
+					}
+				} else if len(after) >= 2 && (after[0] == ':' || after[0] == '=') && after[1] == openQ {
+					// Separator sits inside the closing quote (e.g. "`authorization:` are scanned").
+					return "", false
+				}
+			}
 		}
+
+		if strings.HasPrefix(sig.ID, "generic-") && !isNetrc {
+			if !strings.HasSuffix(sig.Prefix, "=") && !strings.HasSuffix(sig.Prefix, ":") {
+				if len(after) == 0 {
+					return "", false
+				}
+				if bytes.HasPrefix(after, []byte(":=")) || bytes.HasPrefix(after, []byte("=>")) {
+					after = bytes.TrimSpace(after[2:])
+				} else if after[0] == ':' {
+					after = bytes.TrimSpace(after[1:])
+				} else if after[0] == '=' {
+					if len(after) > 1 && after[1] == '=' {
+						return "", false
+					}
+					after = bytes.TrimSpace(after[1:])
+				} else {
+					return "", false
+				}
+			}
+			if isSourceFile {
+				if len(after) == 0 || (after[0] != '"' && after[0] != '\'' && after[0] != '`') {
+					return "", false
+				}
+			}
+		} else if !strings.HasSuffix(sig.Prefix, "=") && !strings.HasSuffix(sig.Prefix, ":") {
+			if bytes.HasPrefix(after, []byte(":=")) || bytes.HasPrefix(after, []byte("=>")) {
+				after = bytes.TrimSpace(after[2:])
+			} else if len(after) > 0 && (after[0] == '=' || after[0] == ':' || after[0] == ',') {
+				if after[0] == '=' && len(after) > 1 && after[1] == '=' {
+					return "", false
+				}
+				after = bytes.TrimSpace(after[1:])
+			}
+		}
+	} else {
+		after = bytes.TrimSpace(val[start:])
 	}
 
 	// Strict bypass for PEM headers (don't break on spaces, keep dashes)
 	if bytes.HasPrefix(after, []byte("-----BEGIN ")) {
 		endIdx := bytes.Index(after[11:], []byte("-----"))
 		if endIdx != -1 {
-			return string(after[:11+endIdx+5])
+			return string(after[:11+endIdx+5]), false
 		}
-		return string(after) // fallback
+		return string(after), false
 	}
 
-	// Explicitly handle quotes so we don't accidentally consume empty strings like "" or ''
 	hasQuote := false
 	var quoteCh byte
-	if start > 0 && (val[start-1] == '"' || val[start-1] == '\'' || val[start-1] == '`') {
+	isEscapedOpenQuote := false
+	if !sig.IsAssignmentOrKeyword && start > 0 && (val[start-1] == '"' || val[start-1] == '\'' || val[start-1] == '`') {
 		hasQuote = true
 		quoteCh = val[start-1]
+		isEscapedOpenQuote = start >= 2 && val[start-2] == '\\'
 	}
-
-	after = bytes.TrimLeft(after, "=:,() \t\n\r")
 
 	if !hasQuote && len(after) > 0 && (after[0] == '"' || after[0] == '\'' || after[0] == '`') {
 		hasQuote = true
 		quoteCh = after[0]
 		after = after[1:]
-		// For JSON-format "KEY": "value", after stripping the key-name's closing
-		// quote we land on ": \"value\"". Skip any separators/whitespace and
-		// consume the value's own opening quote so we land on the raw secret.
-		if trimmed := bytes.TrimLeft(after, "=:, \t\n\r"); len(trimmed) > 0 &&
-			(trimmed[0] == '"' || trimmed[0] == '\'' || trimmed[0] == '`') {
-			quoteCh = trimmed[0]
-			after = trimmed[1:]
-		}
 	}
 
 	// Early return for GitHub Actions / Jinja / Helm expressions like ${{...}} or {{...}}
-	// These must pass intact to the context classifier to be recognized as safe placeholders.
 	if bytes.HasPrefix(after, []byte("${{")) {
 		end := bytes.Index(after, []byte("}}"))
 		if end != -1 {
-			return string(after[:end+2])
+			return string(after[:end+2]), hasQuote
 		}
-		return string(after)
+		return string(after), hasQuote
 	}
 	if bytes.HasPrefix(after, []byte("{{")) {
 		end := bytes.Index(after, []byte("}}"))
 		if end != -1 {
-			return string(after[:end+2])
+			return string(after[:end+2]), hasQuote
 		}
-		return string(after)
+		return string(after), hasQuote
 	}
 
 	if hasQuote {
-		// Truncate exactly at the matching closing quote
-		if endIdx := bytes.IndexByte(after, quoteCh); endIdx >= 0 {
+		if isEscapedOpenQuote {
+			for i := 0; i < len(after); i++ {
+				if after[i] == quoteCh {
+					if i > 0 && after[i-1] == '\\' {
+						after = after[:i-1]
+						break
+					}
+					after = after[:i]
+					break
+				}
+			}
+		} else if endIdx := findClosingQuote(after, quoteCh); endIdx >= 0 {
 			after = after[:endIdx]
 		}
 	} else {
-		// Truncate at the first closing quote to properly isolate tokens in minified code
 		if qIdx := bytes.IndexAny(after, "\"'`"); qIdx > 0 {
 			after = after[:qIdx]
 		}
 	}
 
-	// Optimize: find the end of the first field without allocating a full fields slice via bytes.FieldsFunc
+	isGeneric := strings.HasPrefix(sig.ID, "generic-")
+	preserveExactQuoted := hasQuote && (isGeneric || (!isGeneric && sig.Validator == nil))
+
 	endIdx := -1
-	for i, b := range after {
-		isTerm := b == ' ' || b == '\t' || b == '\n' || b == '\r' || (!hasQuote && b == ';')
-		if !strings.Contains(sig.ID, "-dsn") && !strings.Contains(sig.ID, "url-basic-auth") && !strings.Contains(sig.ID, "webhook") {
-			if b == '@' || (!hasQuote && b == '/') || b == '?' || b == '&' {
-				isTerm = true
+	if !preserveExactQuoted {
+		for i, b := range after {
+			isTerm := b == ' ' || b == '\t' || b == '\n' || b == '\r' || (!hasQuote && b == ';')
+			if !strings.Contains(sig.ID, "-dsn") && !strings.Contains(sig.ID, "url-basic-auth") && !strings.Contains(sig.ID, "webhook") {
+				if !hasQuote && (b == '@' || b == '/' || b == '?' || b == '&') {
+					isTerm = true
+				}
+			}
+			if isTerm {
+				endIdx = i
+				break
 			}
 		}
-		if isTerm {
-			endIdx = i
-			break
-		}
 	}
+
 	var firstField []byte
 	if endIdx == -1 {
 		firstField = after
@@ -1487,26 +1615,32 @@ func extractTokenFromOffset(val []byte, sig *trie.Signature, offset int, isSourc
 		firstField = after[:endIdx]
 	}
 
-	if bytes.ContainsAny(firstField, "()") {
-		return ""
+	if !hasQuote && bytes.ContainsAny(firstField, "()") {
+		return "", false
 	}
-	cleaned := cleanTokenBytes(firstField)
+
+	var cleaned []byte
+	if hasQuote && isGeneric {
+		cleaned = firstField
+	} else {
+		cleaned = cleanTokenBytes(firstField)
+	}
 	if len(cleaned) == 0 {
-		return ""
+		return "", false
 	}
-	if strings.HasPrefix(sig.ID, "generic-") && !isNetrc {
-		// Generic key must have assignment operator (= or :) between prefix and token.
+
+	if isGeneric && !isNetrc {
 		idx := bytes.Index(val[offset+1:], cleaned)
 		if idx != -1 {
 			between := val[offset+1 : offset+1+idx]
 			if bytes.IndexByte(between, '=') == -1 && bytes.IndexByte(between, ':') == -1 {
-				return ""
+				return "", false
 			}
 		} else {
-			return ""
+			return "", false
 		}
 	}
-	return string(cleaned)
+	return string(cleaned), hasQuote
 }
 
 // cleanTokenBytes strips non-alphanumeric characters commonly found trailing or leading
@@ -1551,14 +1685,24 @@ func isStrictBip39Mnemonic(val string) bool {
 	return count == 12 || count == 15 || count == 18 || count == 21 || count == 24
 }
 
+var (
+	envPlaceholderRE    = regexp.MustCompile(`^\$\{?[A-Z_][A-Z0-9_]*\}?$`)
+	configPlaceholderRE = regexp.MustCompile(`^<[^>]+>$|^\[\[.+\]\]$|^\{\{.+\}\}$|^\$\{\{.+\}\}$`)
+)
+
+func isPlaceholderExpression(token string) bool {
+	return envPlaceholderRE.MatchString(token) || configPlaceholderRE.MatchString(token)
+}
+
 // isPlausibleSecretToken returns true when the token is a plausible secret
 // rather than a code identifier or format verb.
-//
-// The key heuristic: for signatures with very short prefixes (≤ 3 bytes, like
-// "AC", "SK", "SG."), the suffix (token minus prefix) must be long enough to
-// qualify as a secret and must not look like a plain CamelCase/PascalCase
-// Go identifier (all ASCII letters and digits with no special chars).
 func isPlausibleSecretToken(token, prefix, sigID string, minLen int) bool {
+	return isPlausibleSecretTokenWithQuote(token, prefix, sigID, minLen, false)
+}
+
+// isPlausibleSecretTokenWithQuote evaluates token plausibility while respecting
+// whether the token was extracted from an explicit quoted string literal.
+func isPlausibleSecretTokenWithQuote(token, prefix, sigID string, minLen int, isQuoted bool) bool {
 	if len(token) > 400 {
 		return false
 	}
@@ -1577,17 +1721,27 @@ func isPlausibleSecretToken(token, prefix, sigID string, minLen int) bool {
 		return false
 	}
 	minAllowed := minLen / 2
-	if sigID == "generic-password-key" || sigID == "generic-secret-key" ||
-		strings.HasPrefix(sigID, "generic-pass-") || strings.HasPrefix(sigID, "generic-pwd-") {
+	if sigID == "generic-secret-key" || isGenericPasswordSig(sigID) {
 		minAllowed = 6
+	} else if sigID == "bearer-token" {
+		minAllowed = 12
+	} else if sigID == "vercel-token" || sigID == "cloudflare-api-token" {
+		if minAllowed < 16 {
+			minAllowed = 16
+		}
 	}
 	if len(token) < minAllowed {
 		return false
 	}
 
-	// 1. Reject function-call expressions (contain parentheses) and placeholders.
-	// Real secrets never contain ( or ) or { or } or < or >.
-	if strings.ContainsAny(token, "(){}<>") {
+	allowQuotedSpecials := isQuoted && (strings.HasPrefix(sigID, "generic-") || sigID == "bearer-token")
+
+	if isPlaceholderExpression(token) {
+		return false
+	}
+
+	// 1. Reject function-call expressions and unquoted brackets/braces.
+	if !allowQuotedSpecials && strings.ContainsAny(token, "(){}<>") {
 		return false
 	}
 
@@ -1612,13 +1766,13 @@ func isPlausibleSecretToken(token, prefix, sigID string, minLen int) bool {
 
 	// 2. Reject common variable references (e.g. settings.SECRET_KEY, process.env.PASSWORD)
 	lowerToken := strings.ToLower(token)
-	if strings.Contains(lowerToken, "settings.") || strings.Contains(lowerToken, "config.") || strings.Contains(lowerToken, "env.") {
+	if strings.Contains(lowerToken, "settings.") || strings.Contains(lowerToken, "config.") ||
+		strings.Contains(lowerToken, "env.") || strings.Contains(lowerToken, "process.env.") {
 		return false
 	}
 
-	// 3. Stricter checks for generic rules to eliminate variable name/type/expression leaks
-	if strings.HasPrefix(sigID, "generic-") {
-		// Reject tokens consisting entirely of lowercase letters and underscores (lowercase variable names)
+	// 3. Stricter checks for generic rules and bearer-token
+	if strings.HasPrefix(sigID, "generic-") || sigID == "bearer-token" {
 		isLowercaseId := true
 		for _, r := range token {
 			if !((r >= 'a' && r <= 'z') || r == '_') {
@@ -1629,22 +1783,22 @@ func isPlausibleSecretToken(token, prefix, sigID string, minLen int) bool {
 		if isLowercaseId {
 			return false
 		}
-		// Reject tokens with logic operators, colons, or spaces
-		if strings.ContainsAny(token, "$[]*;|&\"!? :") || strings.Contains(token, "->") {
-			return false
+		if !allowQuotedSpecials && sigID != "bearer-token" {
+			if strings.ContainsAny(token, "$[]*;|&\"!? :") || strings.Contains(token, "->") {
+				return false
+			}
+			if strings.Contains(token, ".") {
+				return false
+			}
+		} else if sigID == "bearer-token" && !isQuoted {
+			if strings.Contains(token, "->") || strings.Contains(token, "::") {
+				return false
+			}
 		}
-		// If it's a property path (contains dot) and it's from a generic rule, reject it
-		if strings.Contains(token, ".") {
-			return false
-		}
-		// Reject YAML/config key names being mistaken for secret values.
-		// This catches cases where "api-key:" has no value and the key name itself is returned.
 		if isKeyNameToken(token) {
 			return false
 		}
-		// If a generic API/Secret token consists ONLY of letters (no digits), it's overwhelmingly
-		// likely to be a CamelCase/PascalCase variable or class name, not a real token.
-		if !strings.Contains(sigID, "password") {
+		if strings.HasPrefix(sigID, "generic-") && !isGenericPasswordSig(sigID) {
 			isOnlyLetters := true
 			for _, r := range token {
 				if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
@@ -1655,11 +1809,25 @@ func isPlausibleSecretToken(token, prefix, sigID string, minLen int) bool {
 			if isOnlyLetters {
 				return false
 			}
+		} else if sigID == "bearer-token" {
+			isOnlyLetters := true
+			upperCount := 0
+			for _, r := range token {
+				if r >= 'A' && r <= 'Z' {
+					upperCount++
+				} else if !(r >= 'a' && r <= 'z') {
+					isOnlyLetters = false
+					break
+				}
+			}
+			if isOnlyLetters && upperCount <= 1 {
+				return false
+			}
 		}
 	}
 
 	// 4. Reject common dummy passwords and HTML form attributes
-	if strings.Contains(sigID, "password") {
+	if isGenericPasswordSig(sigID) {
 		if lowerToken == "password" || lowerToken == "new-password" || lowerToken == "current-password" ||
 			lowerToken == "false" || lowerToken == "true" || lowerToken == "null" || lowerToken == "undefined" ||
 			lowerToken == "dummy" || lowerToken == "test" || lowerToken == "secret" || lowerToken == "example" ||
@@ -1669,8 +1837,7 @@ func isPlausibleSecretToken(token, prefix, sigID string, minLen int) bool {
 	}
 
 	// 5. Reject all-uppercase snake_case constants (e.g. CALIBRATION_PROMPTS_FILE)
-	// for generic rules and generic entropy rules (hex, base64, high-entropy).
-	if strings.HasPrefix(sigID, "generic-") || sigID == "hex" || sigID == "base64" || strings.Contains(sigID, "high-entropy") {
+	if strings.HasPrefix(sigID, "generic-") || strings.HasPrefix(sigID, "wordpress-") || sigID == "bearer-token" || sigID == "hex" || sigID == "base64" || strings.Contains(sigID, "high-entropy") {
 		isAllCapsConstant := true
 		hasLetter := false
 		for _, r := range token {
@@ -1686,13 +1853,11 @@ func isPlausibleSecretToken(token, prefix, sigID string, minLen int) bool {
 			return false
 		}
 	}
-	// Reject Rust/C++ path expressions containing the :: separator.
-	if strings.Contains(token, "::") {
+	if !allowQuotedSpecials && (strings.Contains(token, "::") || strings.Contains(token, "->")) {
 		return false
 	}
 	// Reject TextMate grammar scope names: all-lowercase dotted words like
 	// "entity.name.type.class" found in editor theme definitions.
-	// Real secrets always contain uppercase letters, digits, or special chars.
 	if strings.Contains(token, ".") {
 		isGrammarScope := true
 		for _, r := range token {
@@ -1706,32 +1871,28 @@ func isPlausibleSecretToken(token, prefix, sigID string, minLen int) bool {
 		}
 	}
 	// Reject tokens that contain obvious regex syntax (False Positive reduction)
-	if strings.Contains(token, "[") && strings.Contains(token, "]") {
-		return false
-	}
-	if strings.Contains(token, "{") && strings.Contains(token, "}") {
-		return false
+	if !allowQuotedSpecials {
+		if strings.Contains(token, "[") && strings.Contains(token, "]") {
+			return false
+		}
+		if strings.Contains(token, "{") && strings.Contains(token, "}") {
+			return false
+		}
 	}
 	if strings.Contains(token, "(?:") || strings.Contains(token, ".*") {
 		return false
 	}
-	// Reject tokens that are identical to their prefix (no secret material attached).
-	// This prevents false positives on regex signatures or empty mock strings.
 	if token == prefix {
 		return false
 	}
-	// For short letter-only prefixes (e.g. AC, SK), apply stricter checks to avoid CamelCase code identifiers.
-	if len(prefix) > 0 && len(prefix) <= 3 && isPureIdentifier(prefix) {
+	if !strings.HasPrefix(sigID, "generic-") && len(prefix) > 0 && len(prefix) <= 3 && isPureIdentifier(prefix) {
 		suffix := token
 		if strings.HasPrefix(strings.ToLower(token), strings.ToLower(prefix)) {
 			suffix = token[len(prefix):]
 		}
-		// The suffix must be long enough.
 		if len(suffix) < minLen {
 			return false
 		}
-		// If the suffix is pure ASCII letters/digits it looks like a code
-		// identifier (e.g., "ACAccountSID", "SKStatusCode") — reject it.
 		if isPureIdentifier(suffix) {
 			return false
 		}

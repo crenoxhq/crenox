@@ -80,23 +80,44 @@ func CheckForUpdateAsync() <-chan string {
 		cache.LastCheck = now
 		cache.LatestVersion = latestStable
 
-		os.MkdirAll(filepath.Dir(cachePath), 0755)
-		data, _ := json.Marshal(cache)
-		os.WriteFile(cachePath, data, 0644)
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err == nil {
+			if data, err := json.Marshal(cache); err == nil {
+				if tmp, err := os.CreateTemp(filepath.Dir(cachePath), ".last_check-*.tmp"); err == nil {
+					tmpPath := tmp.Name()
+					if _, werr := tmp.Write(data); werr == nil {
+						if cerr := tmp.Close(); cerr == nil {
+							_ = os.Rename(tmpPath, cachePath)
+						} else {
+							_ = os.Remove(tmpPath)
+						}
+					} else {
+						_ = tmp.Close()
+						_ = os.Remove(tmpPath)
+					}
+				}
+			}
+		}
 
-		if isNewer(cache.LatestVersion, version.Version) {
+		if IsNewer(cache.LatestVersion, version.Version) {
 			res <- fmt.Sprintf("Notice: Crenox update (%s) is available! Run 'crenox update' to upgrade.", cache.LatestVersion)
 		}
 	}()
 	return res
 }
 
-func isNewer(latest, current string) bool {
+// IsNewer reports whether latest is a higher semantic version than current.
+func IsNewer(latest, current string) bool {
 	if latest == "" || current == "dev" || strings.HasPrefix(current, "dev-") || strings.Contains(current, "dirty") {
 		return false
 	}
-	latest = strings.TrimPrefix(latest, "v")
-	current = strings.TrimPrefix(current, "v")
+	stripBuild := func(v string) string {
+		if idx := strings.IndexByte(v, '+'); idx != -1 {
+			return v[:idx]
+		}
+		return v
+	}
+	latest = stripBuild(strings.TrimPrefix(latest, "v"))
+	current = stripBuild(strings.TrimPrefix(current, "v"))
 
 	// Helper to extract numeric part before any hyphen
 	getNum := func(part string) int {
@@ -134,4 +155,8 @@ func isNewer(latest, current string) bool {
 	}
 
 	return false
+}
+
+func isNewer(latest, current string) bool {
+	return IsNewer(latest, current)
 }

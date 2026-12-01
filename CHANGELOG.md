@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-01
+
+### Added
+- **`--include-tests` Flag & `include_tests` Config Option:** Added `--include-tests` to `crenox scan` and `crenox run` (and `include_tests` in `.crenox.yaml`) to optionally scan test, fixture, and sample-env files that are suppressed by default.
+- **WooCommerce REST API Signatures (`woocommerce-consumer-key`, `woocommerce-consumer-secret`, Closes #12):** Added built-in Tier 1 detection for WooCommerce Consumer Keys (`ck_` + 40 hex, `HIGH`) and Consumer Secrets (`cs_` + 40 hex, `CRITICAL`) in `internal/trie/trie.go` with unit tests in `tests/trie_test.go`.
+- **Bearer Authentication Token Signature (`bearer-token`):** Added built-in Tier 1 detection for `Bearer ` tokens (`HIGH` severity) in `internal/trie/trie.go` with quoted and `Authorization`-context extraction (`extractBearerToken` in `internal/scanner/scanner.go`).
+- **Contextual Crenox Pro Pilot Tips:** Added non-intrusive, automation-safe (`FormatPretty` only; suppressed when `CI` or `CRENOX_NO_TIPS` is set and omitted on clean/1–2 finding commits and machine formats) Pro remediation/fleet tips in `internal/reporter/reporter.go`, `cmd/crenox/commands/install.go`, and `cmd/crenox/commands/version.go`.
+- **Additional Sample Env Exclusions:** Added `**/.env.template` and `**/.example.env` to default `ExcludePaths` in `internal/config/config.go` and `safeFileSuffixes` in `internal/context/context.go`.
+- **QA & Regression Test Suite:** Expanded unit and integration tests across `cmd/crenox/commands/commands_test.go`, `internal/scanner/scanner_internal_test.go`, `internal/reporter/reporter_test.go`, `internal/git/git_test.go`, `internal/config/validation_test.go`, and `internal/updater/updater_test.go`.
+
+### Fixed
+- **Scanner Streaming, Line Framing & Allowlist Matching (Bug 1):** Implemented fail-closed `ScanReaderErr` propagation, fixed line framing and oversized line skipping across 64 KB buffer boundaries, fixed `-----END ...-----` PEM footer detection across 64 KB chunks and inline PEM lines, added `StripCommitPrefix` normalization for `<commit>:` prefixes in history mode, and added `globMatch` so `*` in `allowlist_patterns` matches across `/` in URLs and base64 tokens.
+- **Token Extraction, Boundaries & Quoted Special Characters (Bug 2):** Preserved quoted special characters for `generic-*` and `bearer-token` rules (`isPlausibleSecretTokenWithQuote`), handled quoted JSON/PHP map keys (`"password": "secret"`, `'api_key' => 'secret'`), enabled `isValidMatchBoundary` for snake_case (`_`) and camelCase transitions on `generic-*` rules, and hardened `trie.Build` to copy input slices and reject non-ASCII prefixes cleanly.
+- **Removed Silent Markdown, Documentation & Checksum Blind Spots (Bug 3):** Removed `.md`, `README`, `.rst`, `docs/`, `doc/`, `.po`, `.pot`, `.mo`, `.xliff`, `.supp`, `.sum`, `go.sum`, `seed/`, and `seeds/` from Tier 3 `IsTestFilePath` silent suppression so documentation and checksum files are scanned by default; narrowed short safe variable words (`test`, `demo`, `sample`, etc.) to identifier word boundaries (`hasIdentifierWord`); and prevented `#nosec` / `nolint` comment directives from suppressing `CRITICAL` Tier 1 secrets (which require `crenox:ignore`).
+- **Git & CLI Subcommand Hardening (`internal/git`, `cmd/crenox/commands`):**
+  - Switched staged file discovery (`ListStagedFilesInDir`) to NUL-delimited `git diff --cached --name-status -z --diff-filter=ACMRT` to handle spaces, non-ASCII filenames, and `T` (typechange) entries; added `GetStagedBlobSizeInDir` pre-flight size checks; made `FilterAddedLines` hunk-aware so `++` content lines are preserved; and made `crenox run` work reliably from repository subdirectories.
+  - Fixed `crenox scan` pruning root directories named `dist`, refined single/multi-root display path formatting, and prevented fail-fast `SIGPIPE` errors in `crenox scan --history`.
+  - Updated `crenox install` to resolve worktree/submodule hook directories via `git rev-parse --git-path hooks`, POSIX-quote `CRENOX_BIN` in generated hook scripts, and warn before overwriting non-Crenox hooks; hardened `crenox uninstall` to verify Crenox ownership before removing `core.hooksPath` or local hooks and refined package manager detection (`pkg`, Homebrew prefix).
+  - Hardened `crenox update` (`os.CreateTemp`, `Sync()`, `io.LimitReader`, `x86_64` asset matching) and `internal/updater` (`IsNewer` `+build` stripping, atomic cache writes).
+- **Reporter & Config Validation Hardening (`internal/reporter`, `internal/config`):**
+  - Separated `prettyPalette` and `plainPalette` so `plain` format never emits ANSI color codes, made `RedactLineContent` and `truncateForDisplay` UTF-8 rune-safe, sorted SARIF rules deterministically, and added fallback rule ID handling for GitLab SAST output.
+  - Updated `.crenox.yaml` discovery (`findConfigFile`) to walk upward to the `.git` boundary, rejected `NaN`/`Inf` in `entropy_threshold`, validated `exclude_paths` globs, and rejected duplicate or non-ASCII `custom_signatures`.
+
+### Security
+- **Fail-Closed Checksum Verification in Installer:** Hardened `scripts/install.sh` and `docs/install.sh` to abort if SHA-256 checksum verification fails, checksum files (`checksums.txt` / `.sha256`) cannot be fetched, or no SHA-256 tool is available, unless explicitly bypassed via `--skip-verify` or `CRENOX_SKIP_VERIFY=1`.
+
+### Changed
+- **Documentation, CI & Release Tooling Sync:** Updated `README.md`, `.crenox.yaml.example`, `action.yml`, `Makefile`, `scripts/test.sh`, `.goreleaser.yaml`, `TODO.md`, and `docs/` assets for Go `1.23+`, exact signature coverage (138 rules / 137 unique IDs + `bip39-mnemonic`), Tier 2/3 behavior, and CLI/output accuracy.
+
 ## [2.1.11] - 2026-10-28
 
 ### Security & Detection Engine
@@ -86,7 +115,7 @@ Crenox thrives as a community-driven, zero-dependency Git security scanner. We w
 
 ### Changed
 - **Secured by Crenox Badge & Branding:** Added the official pill badge and SVG branding to documentation footer and mobile 3-bars drawer (`docs/index.html`, `docs/index-ar.html`, `docs/wild.html`, `docs/wild-ar.html`, `docs/style.css`).
-- **Demo Asset Refresh:** Re-recorded and generated fresh `docs/assets/demo.cast` and `docs/assets/demo.gif` for v2.1.9 with natural terminal metrics and Dracula styling.
+- **Demo Asset Refresh:** Re-recorded and generated fresh `docs/demo.cast` and `docs/demo.gif` for v2.1.9 with natural terminal metrics and Dracula styling.
 
 ## [2.1.8] - 2026-09-12
 

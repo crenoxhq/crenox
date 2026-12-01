@@ -1,7 +1,7 @@
 // Package version exposes build-time metadata injected via ldflags.
 // Build with:
 //
-//	go build -ldflags "-X github.com/crenoxhq/crenox/v2/pkg/version.Version=v1.0.0 \
+//	go build -ldflags "-X github.com/crenoxhq/crenox/v2/pkg/version.Version=$(git describe --tags --always) \
 //	                    -X github.com/crenoxhq/crenox/v2/pkg/version.Commit=$(git rev-parse --short HEAD) \
 //	                    -X github.com/crenoxhq/crenox/v2/pkg/version.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 package version

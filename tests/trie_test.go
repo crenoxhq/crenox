@@ -402,7 +402,7 @@ func TestTrie_GitHubUserToServerToken(t *testing.T) {
 	validCases := []string{
 		`token := "ghu_1234567890abcdef1234567890abcdef"`,
 		`export GH_USER_TOKEN=ghu_ABCDEFGHIJKLMNOPQRST`, // exactly 20 chars
-		`ghu_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890`,       // exactly 40 chars
+		`ghu_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890`,      // exactly 40 chars
 	}
 	for _, tc := range validCases {
 		matches := search(a, tc)
@@ -434,7 +434,7 @@ func TestTrie_GitHubUserToServerToken(t *testing.T) {
 
 	// Invalid tokens fail validator
 	invalidTokens := []string{
-		"ghu_short",                                        // < 20 chars
+		"ghu_short", // < 20 chars
 		"ghu_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890EXTRA123", // > 40 chars
 		"ghu_with_special!chars123",                        // invalid char '!'
 		"ghu_with_spaces in_token",                         // invalid spaces
@@ -496,6 +496,131 @@ func TestTrie_IsAssignmentOrKeyword_PrefixRuleGuards(t *testing.T) {
 			if sig.IsAssignmentOrKeyword {
 				t.Errorf("signature %q should have IsAssignmentOrKeyword=false, but was true", sig.ID)
 			}
+		}
+	}
+}
+
+func TestTrie_BuildImmutability(t *testing.T) {
+	// Record initial IsAssignmentOrKeyword states of BuiltinSignatures.
+	before := make([]bool, len(trie.BuiltinSignatures))
+	for i, sig := range trie.BuiltinSignatures {
+		before[i] = sig.IsAssignmentOrKeyword
+	}
+
+	_ = trie.Build(trie.BuiltinSignatures)
+	for i, sig := range trie.BuiltinSignatures {
+		if sig.IsAssignmentOrKeyword != before[i] {
+			t.Fatalf("trie.Build mutated BuiltinSignatures[%d] (%s).IsAssignmentOrKeyword from %v to %v",
+				i, sig.ID, before[i], sig.IsAssignmentOrKeyword)
+		}
+	}
+
+	// Custom slice with assignment-style prefix must also remain unmutated.
+	custom := []trie.Signature{
+		{ID: "custom-pw", Prefix: "password=", Severity: "HIGH"},
+		{ID: "non-ascii", Prefix: "clé_secrète_", Severity: "LOW"},
+	}
+	a := trie.Build(custom)
+	if custom[0].IsAssignmentOrKeyword {
+		t.Errorf("trie.Build mutated caller slice element custom[0].IsAssignmentOrKeyword")
+	}
+	if matches := search(a, `password="Ab1Cd2Ef3Gh4!"`); len(matches) == 0 {
+		t.Errorf("expected custom-pw match from built automaton")
+	}
+}
+
+func TestTrie_VercelAndCloudflareToken(t *testing.T) {
+	a := buildDefaultAutomaton()
+
+	// Vercel token with lowercase characters matches trie and validator.
+	vercelMatches := search(a, `VERCEL_TOKEN="vercel_aBcDeFgHiJkLmNoPqRsTuVwX"`)
+	assertAtLeastOneMatch(t, vercelMatches, "vercel-token")
+
+	// Cloudflare API token with lowercase characters matches trie and validator.
+	cfMatches := search(a, `CF_API_TOKEN="CF_aBcDeFgHiJkLmNoPqRsTuVwX"`)
+	assertAtLeastOneMatch(t, cfMatches, "cloudflare-api-token")
+
+	var vercelSig, cfSig *trie.Signature
+	for i := range trie.BuiltinSignatures {
+		switch trie.BuiltinSignatures[i].ID {
+		case "vercel-token":
+			vercelSig = &trie.BuiltinSignatures[i]
+		case "cloudflare-api-token":
+			cfSig = &trie.BuiltinSignatures[i]
+		}
+	}
+	if vercelSig == nil || vercelSig.Validator == nil {
+		t.Fatal("vercel-token signature or validator not found")
+	}
+	if cfSig == nil || cfSig.Validator == nil {
+		t.Fatal("cloudflare-api-token signature or validator not found")
+	}
+
+	// ALL_UPPERCASE identifiers must be rejected by validators.
+	if vercelSig.Validator.MatchString("VERCEL_OUTPUT_DIR") {
+		t.Error("expected ALL_UPPERCASE VERCEL_OUTPUT_DIR to fail vercel-token validator")
+	}
+	if vercelSig.Validator.MatchString("vercel_ALLCAPS123456") {
+		// lowercase 'vercel_' prefix actually has lowercase in 'vercel_', wait: validator requires lowercase after vercel_!
+		t.Error("expected vercel_ALLCAPS123456 (no lowercase after prefix) to fail vercel-token validator")
+	}
+	if !vercelSig.Validator.MatchString("vercel_aBc123XyZ4567890") {
+		t.Error("expected valid vercel_ token to match validator")
+	}
+
+	if cfSig.Validator.MatchString("CF_FUNCTION_TABLE_PRESENT") {
+		t.Error("expected ALL_UPPERCASE CF_FUNCTION_TABLE_PRESENT to fail cloudflare-api-token validator")
+	}
+	if !cfSig.Validator.MatchString("CF_aBc123XyZ4567890") {
+		t.Error("expected valid CF_ token to match validator")
+	}
+}
+
+func TestTrie_WooCommerceRESTKeys(t *testing.T) {
+	a := buildDefaultAutomaton()
+
+	validCK := "ck_0123456789abcdef0123456789abcdef01234567"
+	validCS := "cs_0123456789ABCDEF0123456789abcdef01234567"
+
+	ckMatches := search(a, `WC_KEY="`+validCK+`"`)
+	assertAtLeastOneMatch(t, ckMatches, "woocommerce-consumer-key")
+
+	csMatches := search(a, `WC_SECRET="`+validCS+`"`)
+	assertAtLeastOneMatch(t, csMatches, "woocommerce-consumer-secret")
+
+	var ckSig, csSig *trie.Signature
+	for i := range trie.BuiltinSignatures {
+		switch trie.BuiltinSignatures[i].ID {
+		case "woocommerce-consumer-key":
+			ckSig = &trie.BuiltinSignatures[i]
+		case "woocommerce-consumer-secret":
+			csSig = &trie.BuiltinSignatures[i]
+		}
+	}
+	if ckSig == nil || ckSig.Validator == nil || ckSig.Severity != "HIGH" {
+		t.Fatalf("woocommerce-consumer-key signature missing or misconfigured: %+v", ckSig)
+	}
+	if csSig == nil || csSig.Validator == nil || csSig.Severity != "CRITICAL" {
+		t.Fatalf("woocommerce-consumer-secret signature missing or misconfigured: %+v", csSig)
+	}
+
+	if !ckSig.Validator.MatchString(validCK) || !ckSig.Validator.MatchString(strings.ToUpper(validCK)) {
+		t.Errorf("expected valid ck_ tokens to pass validator")
+	}
+	if !csSig.Validator.MatchString(validCS) || !csSig.Validator.MatchString(strings.ToLower(validCS)) {
+		t.Errorf("expected valid cs_ tokens to pass validator")
+	}
+
+	invalidTokens := []string{
+		"ck_short123",
+		"cs_short123",
+		"ck_0123456789abcdef0123456789abcdef0123456",   // 39 hex
+		"ck_0123456789abcdef0123456789abcdef012345678", // 41 hex
+		"cs_0123456789abcdef0123456789abcdef0123456z",  // non-hex 'z'
+	}
+	for _, inv := range invalidTokens {
+		if ckSig.Validator.MatchString(inv) || csSig.Validator.MatchString(inv) {
+			t.Errorf("expected malformed WooCommerce token %q to fail validator", inv)
 		}
 	}
 }

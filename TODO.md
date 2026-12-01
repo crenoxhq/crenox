@@ -28,7 +28,7 @@ This document serves as our public roadmap to explain upcoming enterprise featur
 
 - [x] **Industry Benchmark Validation**
   *Status: Implemented*
-  Validated Crenox's custom multi-tier extraction engine head-to-head against Gitleaks and Trufflehog using GitGuardian's `sample_secrets` dataset, capturing 100% of historical secrets at an industry-leading 15MB RAM footprint.
+  Validated Crenox's custom multi-tier extraction engine head-to-head against Gitleaks and Betterleaks on GitGuardian's `sample_secrets`, `truffleHogRegexes`, and `serverless-node-api-boilerplate` benchmarks, achieving 100% recall on `sample_secrets` (4/4 filesystem, 9/9 history) with a 13.6–18.4 MB peak RAM footprint.
 
 - [x] **Core Engine Performance Optimizations**
   *Status: Implemented*

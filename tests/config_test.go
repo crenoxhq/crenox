@@ -106,3 +106,50 @@ custom_signatures:
 		t.Fatalf("expected non-nil config")
 	}
 }
+
+func TestConfigLoad_Validation_NaN_Inf_ZeroMaxSize_InvalidGlobs(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. NaN entropy_threshold rejected
+	nanPath := filepath.Join(tmpDir, "nan.yaml")
+	if err := os.WriteFile(nanPath, []byte("entropy_threshold: .nan\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(nanPath); err == nil {
+		t.Error("expected error for NaN entropy_threshold")
+	}
+
+	// 2. +Inf entropy_threshold rejected
+	infPath := filepath.Join(tmpDir, "inf.yaml")
+	if err := os.WriteFile(infPath, []byte("entropy_threshold: .inf\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(infPath); err == nil {
+		t.Error("expected error for +Inf entropy_threshold")
+	}
+
+	// 3. max_file_size_bytes: 0 resets to DefaultMaxFileSizeBytes
+	zeroPath := filepath.Join(tmpDir, "zero.yaml")
+	if err := os.WriteFile(zeroPath, []byte("max_file_size_bytes: 0\nmin_secret_length: 0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgZero, err := config.Load(zeroPath)
+	if err != nil {
+		t.Fatalf("unexpected error loading zero max_file_size_bytes config: %v", err)
+	}
+	if cfgZero.MaxFileSizeBytes != config.DefaultMaxFileSizeBytes {
+		t.Errorf("expected MaxFileSizeBytes=%d when 0 in YAML, got %d", config.DefaultMaxFileSizeBytes, cfgZero.MaxFileSizeBytes)
+	}
+	if cfgZero.MinSecretLength != 1 {
+		t.Errorf("expected MinSecretLength=1 when 0 in YAML, got %d", cfgZero.MinSecretLength)
+	}
+
+	// 4. Invalid exclude_paths glob rejected
+	badGlobPath := filepath.Join(tmpDir, "badglob.yaml")
+	if err := os.WriteFile(badGlobPath, []byte("exclude_paths:\n  - \"[\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(badGlobPath); err == nil {
+		t.Error("expected error for malformed exclude_paths glob")
+	}
+}

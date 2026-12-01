@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -18,12 +19,22 @@ This command performs:
   1. Unsetting the global git config 'core.hooksPath' if it was configured for Crenox.
   2. Deleting the 'crenox' executable binary from your system PATH.
   3. Removing the configuration and data folder located at '~/.config/crenox'.
-  4. Deleting local pre-commit hooks '.git/hooks/pre-commit' in the current working directory.`,
+  4. Deleting local Crenox pre-commit hooks in the current repository.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fmt.Println("Uninstalling Crenox...")
 
-			// a) Unset global hooks path
-			exec.Command("git", "config", "--global", "--unset", "core.hooksPath").Run()
+			// a) Unset global hooks path only if configured for Crenox
+			if out, err := exec.Command("git", "config", "--global", "--get", "core.hooksPath").Output(); err == nil {
+				hooksPath := strings.TrimSpace(string(out))
+				if isCrenoxHooksPath(hooksPath) {
+					if err := exec.Command("git", "config", "--global", "--unset", "core.hooksPath").Run(); err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: failed to unset global git core.hooksPath: %v\n", err)
+					}
+				} else if hooksPath != "" {
+					fmt.Fprintf(os.Stderr, "Skipping global core.hooksPath %q (not managed by Crenox).\n", hooksPath)
+				}
+			}
 
 			// Check if binary is managed by a package manager
 			var pmName, pmCmd string
@@ -48,6 +59,8 @@ This command performs:
 				if err := os.Remove(exePath); err == nil {
 					removedBin = true
 					fmt.Printf("Removed binary: %s\n", exePath)
+				} else if !os.IsNotExist(err) {
+					fmt.Fprintf(os.Stderr, "Warning: failed to remove binary %q: %v\n", exePath, err)
 				}
 			}
 
@@ -58,16 +71,48 @@ This command performs:
 			// c) Remove global hooks directory
 			homeDir, err := os.UserHomeDir()
 			if err == nil {
-				os.RemoveAll(filepath.Join(homeDir, ".config", "crenox"))
+				crenoxDir := filepath.Join(homeDir, ".config", "crenox")
+				if err := os.RemoveAll(crenoxDir); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: failed to remove %q: %v\n", crenoxDir, err)
+				}
 			}
 
-			// d) Remove local pre-commit hook
-			os.Remove(".git/hooks/pre-commit")
+			// d) Remove local pre-commit hook only if it is a Crenox hook
+			localHookPath := ".git/hooks/pre-commit"
+			if hooksDir, err := resolveGitHooksDir("."); err == nil {
+				localHookPath = filepath.Join(hooksDir, "pre-commit")
+			}
+			if data, err := os.ReadFile(localHookPath); err == nil {
+				if isCrenoxHook(data) {
+					if err := os.Remove(localHookPath); err != nil && !os.IsNotExist(err) {
+						fmt.Fprintf(os.Stderr, "Warning: failed to remove local pre-commit hook %q: %v\n", localHookPath, err)
+					} else {
+						fmt.Printf("Removed local hook: %s\n", localHookPath)
+					}
+				} else {
+					fmt.Fprintf(os.Stderr, "Skipping %q (not a Crenox hook).\n", localHookPath)
+				}
+			} else if !os.IsNotExist(err) {
+				fmt.Fprintf(os.Stderr, "Warning: cannot inspect local hook %q: %v\n", localHookPath, err)
+			}
 
 			fmt.Println("Crenox hooks and configurations have been successfully removed.")
 			return nil
 		},
 	}
+}
+
+func isCrenoxHooksPath(hooksPath string) bool {
+	if hooksPath == "" {
+		return false
+	}
+	if strings.Contains(hooksPath, "crenox") {
+		return true
+	}
+	if data, err := os.ReadFile(filepath.Join(hooksPath, "pre-commit")); err == nil {
+		return isCrenoxHook(data)
+	}
+	return false
 }
 
 func isManagedByPackageManager(exePath string) (string, string) {
@@ -82,11 +127,18 @@ func isManagedByPackageManager(exePath string) (string, string) {
 		}
 	}
 
-	// 2. Check Homebrew (macOS / Linux)
+	// 2. Check Homebrew (macOS / Linux), verifying exePath belongs to Homebrew's prefix
 	if _, err := exec.LookPath("brew"); err == nil {
-		cmd := exec.Command("brew", "list", "crenox")
-		if err := cmd.Run(); err == nil {
-			return "Homebrew", "brew uninstall crenox"
+		if out, err := exec.Command("brew", "--prefix").Output(); err == nil {
+			prefix := strings.TrimSpace(string(out))
+			if resolvedPrefix, err := filepath.EvalSymlinks(prefix); err == nil {
+				prefix = resolvedPrefix
+			}
+			if prefix != "" && (strings.HasPrefix(exePath, prefix+string(filepath.Separator)) || strings.Contains(exePath, string(filepath.Separator)+"Cellar"+string(filepath.Separator)+"crenox"+string(filepath.Separator))) {
+				if err := exec.Command("brew", "list", "crenox").Run(); err == nil {
+					return "Homebrew", "brew uninstall crenox"
+				}
+			}
 		}
 	}
 

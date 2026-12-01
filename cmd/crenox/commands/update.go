@@ -18,9 +18,23 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/crenoxhq/crenox/v2/internal/updater"
+	"github.com/crenoxhq/crenox/v2/pkg/version"
 )
 
 var hex64Regex = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
+
+type releaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+type releaseInfo struct {
+	TagName    string         `json:"tag_name"`
+	Prerelease bool           `json:"prerelease"`
+	Assets     []releaseAsset `json:"assets"`
+}
 
 func NewUpdateCmd() *cobra.Command {
 	var (
@@ -67,28 +81,27 @@ This command performs:
 			fmt.Println("Checking GitHub for the latest release...")
 
 			// Try standard HTTP client first, falling back to Google DNS resolver if system resolution fails
-			client := &http.Client{Timeout: 15 * time.Second}
-			resp, err := client.Get("https://api.github.com/repos/crenoxhq/crenox/releases")
+			apiClient := &http.Client{Timeout: 15 * time.Second}
+			downloadClient := &http.Client{Timeout: 2 * time.Minute}
+			resp, err := apiClient.Get("https://api.github.com/repos/crenoxhq/crenox/releases")
 			if err != nil {
-				fallbackClient := &http.Client{
-					Timeout: 15 * time.Second,
-					Transport: &http.Transport{
-						DialContext: (&net.Dialer{
-							Resolver: &net.Resolver{
-								PreferGo: true,
-								Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-									d := net.Dialer{}
-									return d.DialContext(ctx, "udp", "8.8.8.8:53")
-								},
+				fallbackTransport := &http.Transport{
+					DialContext: (&net.Dialer{
+						Resolver: &net.Resolver{
+							PreferGo: true,
+							Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+								d := net.Dialer{}
+								return d.DialContext(ctx, "udp", "8.8.8.8:53")
 							},
-						}).DialContext,
-					},
+						},
+					}).DialContext,
 				}
-				resp, err = fallbackClient.Get("https://api.github.com/repos/crenoxhq/crenox/releases")
+				apiClient = &http.Client{Timeout: 15 * time.Second, Transport: fallbackTransport}
+				downloadClient = &http.Client{Timeout: 2 * time.Minute, Transport: fallbackTransport}
+				resp, err = apiClient.Get("https://api.github.com/repos/crenoxhq/crenox/releases")
 				if err != nil {
 					return fmt.Errorf("failed to reach github: %w", err)
 				}
-				client = fallbackClient
 			}
 			defer resp.Body.Close()
 
@@ -96,21 +109,13 @@ This command performs:
 				return fmt.Errorf("failed to get latest release: http status %d", resp.StatusCode)
 			}
 
-			type ReleaseInfo struct {
-				TagName    string `json:"tag_name"`
-				Prerelease bool   `json:"prerelease"`
-				Assets     []struct {
-					Name               string `json:"name"`
-					BrowserDownloadURL string `json:"browser_download_url"`
-				} `json:"assets"`
-			}
-			var releases []ReleaseInfo
+			var releases []releaseInfo
 
 			if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
 				return fmt.Errorf("failed to decode release JSON: %w", err)
 			}
 
-			var release *ReleaseInfo
+			var release *releaseInfo
 			for i, r := range releases {
 				isBeta := r.Prerelease || strings.Contains(r.TagName, "-beta") || strings.Contains(r.TagName, "-rc")
 				if allowBeta || !isBeta {
@@ -123,32 +128,15 @@ This command performs:
 				return fmt.Errorf("no matching release found")
 			}
 
-			var downloadURL string
-			var downloadName string
-			for _, asset := range release.Assets {
-				lowerName := strings.ToLower(asset.Name)
-				hasOS := strings.Contains(lowerName, goos) || (goos == "darwin" && strings.Contains(lowerName, "macos"))
-				hasArch := strings.Contains(lowerName, goarch) || (goarch == "amd64" && strings.Contains(lowerName, "x86_64")) || (goarch == "386" && strings.Contains(lowerName, "i386"))
-
-				if hasOS && hasArch {
-					// We prefer raw binaries, avoid compressed archives for direct replacement.
-					if !strings.HasSuffix(lowerName, ".tar.gz") && !strings.HasSuffix(lowerName, ".zip") && !strings.HasSuffix(lowerName, ".sha256") {
-						downloadURL = asset.BrowserDownloadURL
-						downloadName = asset.Name
-						break
-					}
+			// Skip update if the active release binary is already at this version or newer.
+			if version.Version != "dev" && !strings.HasPrefix(version.Version, "dev-") && !strings.Contains(version.Version, "dirty") {
+				if strings.TrimPrefix(release.TagName, "v") == strings.TrimPrefix(version.Version, "v") || !updater.IsNewer(release.TagName, version.Version) {
+					fmt.Printf("Crenox is already up to date (%s).\n", version.Version)
+					return nil
 				}
 			}
 
-			var sha256URL string
-			if downloadURL != "" {
-				for _, asset := range release.Assets {
-					if asset.Name == downloadName+".sha256" {
-						sha256URL = asset.BrowserDownloadURL
-						break
-					}
-				}
-			}
+			downloadURL, _, sha256URL := matchReleaseAsset(release.Assets, goos, goarch)
 
 			// Fallback to go install if no raw binary is available.
 			if downloadURL == "" {
@@ -165,7 +153,7 @@ This command performs:
 
 			fmt.Printf("Found binary for %s/%s. Downloading %s...\n", goos, goarch, release.TagName)
 
-			if err := verifyAndInstallBinary(client, exePath, downloadURL, sha256URL, skipVerify); err != nil {
+			if err := verifyAndInstallBinary(downloadClient, exePath, downloadURL, sha256URL, skipVerify); err != nil {
 				return err
 			}
 
@@ -178,17 +166,96 @@ This command performs:
 	return cmd
 }
 
+func matchReleaseAsset(assets []releaseAsset, goos, goarch string) (downloadURL, downloadName, sha256URL string) {
+	disallowedSuffixes := []string{
+		".tar.gz", ".tgz", ".tar.xz", ".zip",
+		".sha256", ".deb", ".rpm", ".apk",
+		".sig", ".pem", ".asc", ".minisig",
+	}
+
+	for _, asset := range assets {
+		lowerName := strings.ToLower(asset.Name)
+		if lowerName == "checksums.txt" {
+			continue
+		}
+		disallowed := false
+		for _, sfx := range disallowedSuffixes {
+			if strings.HasSuffix(lowerName, sfx) {
+				disallowed = true
+				break
+			}
+		}
+		if disallowed {
+			continue
+		}
+		if goos != "windows" && strings.HasSuffix(lowerName, ".exe") {
+			continue
+		}
+
+		// Normalize x86_64 before tokenizing on '-'/'_'/'/'/'.' so 'x86' never matches 'x86_64'.
+		normalized := strings.ReplaceAll(lowerName, "x86_64", "amd64")
+		tokens := strings.FieldsFunc(normalized, func(r rune) bool {
+			return r == '-' || r == '_' || r == '.'
+		})
+
+		hasOS := false
+		hasArch := false
+		for _, tok := range tokens {
+			if tok == goos || (goos == "darwin" && tok == "macos") {
+				hasOS = true
+			}
+			switch goarch {
+			case "amd64":
+				if tok == "amd64" || tok == "x64" {
+					hasArch = true
+				}
+			case "386":
+				if tok == "386" || tok == "i386" || tok == "i686" || tok == "x86" {
+					hasArch = true
+				}
+			case "arm64":
+				if tok == "arm64" || tok == "aarch64" {
+					hasArch = true
+				}
+			case "arm":
+				if tok == "arm" || tok == "armv7" || tok == "armv6" || tok == "armhf" {
+					hasArch = true
+				}
+			default:
+				if tok == goarch {
+					hasArch = true
+				}
+			}
+		}
+
+		if hasOS && hasArch {
+			downloadURL = asset.BrowserDownloadURL
+			downloadName = asset.Name
+			break
+		}
+	}
+
+	if downloadURL != "" {
+		for _, asset := range assets {
+			if asset.Name == downloadName+".sha256" {
+				sha256URL = asset.BrowserDownloadURL
+				break
+			}
+		}
+	}
+	return downloadURL, downloadName, sha256URL
+}
+
 // verifyAndInstallBinary downloads a binary, performs strict cryptographic verification, and atomically replaces targetPath.
 func verifyAndInstallBinary(client *http.Client, targetPath, downloadURL, sha256URL string, skipVerify bool) error {
-	tmpPath := targetPath + ".tmp"
+	out, err := os.CreateTemp(filepath.Dir(targetPath), ".crenox-tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary file: %w", err)
+	}
+	tmpPath := out.Name()
 
 	cleanup := func() {
 		_ = os.Remove(tmpPath)
-	}
-
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
 
 	dlResp, err := client.Get(downloadURL)
@@ -210,7 +277,15 @@ func verifyAndInstallBinary(client *http.Client, targetPath, downloadURL, sha256
 		cleanup()
 		return fmt.Errorf("failed to write binary to disk: %w", err)
 	}
-	out.Close()
+	if err := out.Sync(); err != nil {
+		out.Close()
+		cleanup()
+		return fmt.Errorf("failed to flush binary to disk: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to close temporary binary file: %w", err)
+	}
 
 	if skipVerify {
 		fmt.Println("WARNING: Bypassing SHA-256 cryptographic verification via --skip-verify.")
@@ -235,7 +310,7 @@ func verifyAndInstallBinary(client *http.Client, targetPath, downloadURL, sha256
 		}
 		defer shaResp.Body.Close()
 
-		shaBytes, err := io.ReadAll(shaResp.Body)
+		shaBytes, err := io.ReadAll(io.LimitReader(shaResp.Body, 4096))
 		if err != nil {
 			cleanup()
 			return fmt.Errorf("failed to read SHA-256 checksum file: %w", err)
@@ -272,6 +347,11 @@ func verifyAndInstallBinary(client *http.Client, targetPath, downloadURL, sha256
 			return fmt.Errorf("cryptographic checksum mismatch: expected %s, got %s", expectedHash, actualHash)
 		}
 		fmt.Println("Cryptographic SHA-256 integrity verified.")
+	}
+
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to set executable permissions: %w", err)
 	}
 
 	// Overwrite running executable atomically

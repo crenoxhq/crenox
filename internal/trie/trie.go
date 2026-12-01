@@ -84,7 +84,7 @@ var BuiltinSignatures = []Signature{
 	{ID: "anthropic-key", Description: "Anthropic API Key", Prefix: "sk-ant-", Severity: "CRITICAL"},
 
 	// ── Twilio ────────────────────────────────────────────────────────────────
-	{ID: "twilio-account-sid", Description: "Twilio Account SID", Prefix: "AC", Severity: "MEDIUM", Validator: regexp.MustCompile(`\bAC[a-f0-9]{32}\b`)},
+	{ID: "twilio-account-sid", Description: "Twilio Account SID", Prefix: "AC", Severity: "MEDIUM", Validator: regexp.MustCompile(`^AC[a-f0-9]{32}$`)},
 	{ID: "twilio-auth-token", Description: "Twilio Auth Token prefix", Prefix: "SK", Severity: "MEDIUM", Validator: regexp.MustCompile(`^SK[a-zA-Z0-9]{32}$`)},
 
 	// ── SendGrid ──────────────────────────────────────────────────────────────
@@ -125,13 +125,13 @@ var BuiltinSignatures = []Signature{
 	// Real Vercel API tokens contain lowercase letters.
 	// ALL_UPPERCASE variables (e.g. VERCEL_OUTPUT_DIR) are rejected.
 	{ID: "vercel-token", Description: "Vercel API Token", Prefix: "vercel_", Severity: "HIGH",
-		Validator: regexp.MustCompile(`[a-z]`)},
+		Validator: regexp.MustCompile(`^vercel_[A-Za-z0-9_-]*[a-z][A-Za-z0-9_-]*$`)},
 
 	// ── Cloudflare ────────────────────────────────────────────────────────────
 	// Real Cloudflare API tokens always contain at least one lowercase letter.
 	// ALL_UPPERCASE C macros (e.g. IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT) are rejected.
 	{ID: "cloudflare-api-token", Description: "Cloudflare API Token", Prefix: "CF_", Severity: "MEDIUM",
-		Validator: regexp.MustCompile(`(?i)^CF_[a-z0-9]+$`)},
+		Validator: regexp.MustCompile(`^CF_[A-Za-z0-9_-]*[a-z][A-Za-z0-9_-]*$`)},
 
 	// ── DigitalOcean ─────────────────────────────────────────────────────────
 	{ID: "digitalocean-token", Description: "DigitalOcean Personal Access Token", Prefix: "dop_v1_", Severity: "CRITICAL",
@@ -149,6 +149,12 @@ var BuiltinSignatures = []Signature{
 	{ID: "shopify-access-token", Description: "Shopify App Access Token", Prefix: "shpat_", Severity: "CRITICAL",
 		Validator: regexp.MustCompile(`^shpat_[a-fA-F0-9]{32}$`)},
 
+	// ── WooCommerce ───────────────────────────────────────────────────────────
+	{ID: "woocommerce-consumer-key", Description: "WooCommerce REST API Consumer Key", Prefix: "ck_", Severity: "HIGH",
+		Validator: regexp.MustCompile(`(?i)^ck_[a-f0-9]{40}$`)},
+	{ID: "woocommerce-consumer-secret", Description: "WooCommerce REST API Consumer Secret", Prefix: "cs_", Severity: "CRITICAL",
+		Validator: regexp.MustCompile(`(?i)^cs_[a-f0-9]{40}$`)},
+
 	// ── Generic indicators ────────────────────────────────────────────────────
 	{ID: "generic-password-key", Description: "Hardcoded password assignment", Prefix: "password", Severity: "MEDIUM"},
 	{ID: "generic-pass-key", Description: "Hardcoded password assignment", Prefix: "pass", Severity: "MEDIUM"},
@@ -159,6 +165,7 @@ var BuiltinSignatures = []Signature{
 	{ID: "generic-api-key", Description: "Hardcoded api_key assignment", Prefix: "api_key", Severity: "MEDIUM"},
 	{ID: "generic-token-key", Description: "Hardcoded token assignment", Prefix: "token", Severity: "MEDIUM"},
 	{ID: "generic-auth-key", Description: "Hardcoded auth credential assignment", Prefix: "auth", Severity: "MEDIUM"},
+	{ID: "bearer-token", Description: "Bearer Authentication Token", Prefix: "Bearer ", Severity: "HIGH"},
 	{ID: "npm-auth-token", Description: "npm registry authentication token", Prefix: "_authToken", Severity: "CRITICAL",
 		Validator: regexp.MustCompile(`^[A-Za-z0-9+/=_-]{20,}$`)},
 	// npm-auth-key matches "_auth" in .npmrc files. Real npm _auth values are
@@ -170,23 +177,23 @@ var BuiltinSignatures = []Signature{
 
 	// ── Heroku ────────────────────────────────────────────────────────────────
 	{ID: "heroku-api-key", Description: "Heroku API Key", Prefix: "HEROKU_API_KEY", Severity: "HIGH",
-		Validator: regexp.MustCompile(`(?i)[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|[a-f0-9]{32}`)},
+		Validator: regexp.MustCompile(`(?i)^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|[a-f0-9]{32})$`)},
 	{ID: "heroku-oauth-token", Description: "Heroku OAuth Token", Prefix: "heroku_oauth_token", Severity: "HIGH",
-		Validator: regexp.MustCompile(`(?i)[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}`)},
+		Validator: regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)},
 
 	// ── GitHub environment tokens ─────────────────────────────────────────────
 	// GITHUB_TOKEN matches standalone: export GITHUB_TOKEN="..."
 	// _GITHUB_TOKEN matches as a suffix: JEKYLL_GITHUB_TOKEN, CI_GITHUB_TOKEN, etc.
 	{ID: "github-env-token", Description: "GitHub Token (via environment variable)", Prefix: "GITHUB_TOKEN", Severity: "CRITICAL",
-		Validator: regexp.MustCompile(`(?i)(ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[a-zA-Z0-9_]{20,}|[a-f0-9]{40}`)},
+		Validator: regexp.MustCompile(`(?i)^(?:(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[a-zA-Z0-9_]{20,}|[a-f0-9]{40})$`)},
 	{ID: "github-env-token-suffix", Description: "GitHub Token (env var suffix, e.g. JEKYLL_GITHUB_TOKEN)", Prefix: "_GITHUB_TOKEN", Severity: "HIGH",
-		Validator: regexp.MustCompile(`(?i)(ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[a-zA-Z0-9_]{20,}|[a-f0-9]{40}`)},
+		Validator: regexp.MustCompile(`(?i)^(?:(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[a-zA-Z0-9_]{20,}|[a-f0-9]{40})$`)},
 
 	// ── Framework / Ruby / Rails secret keys ─────────────────────────────────
 	{ID: "rails-secret-key-base", Description: "Rails secret_key_base", Prefix: "secret_key_base", Severity: "HIGH",
-		Validator: regexp.MustCompile(`(?i)[a-f0-9]{60,}`)},
+		Validator: regexp.MustCompile(`(?i)^[a-f0-9]{60,}$`)},
 	{ID: "rails-secret-key-base-colon", Description: "Rails secret_key_base (colon assignment)", Prefix: "secret_key_base:", Severity: "HIGH",
-		Validator: regexp.MustCompile(`(?i)[a-f0-9]{60,}`)},
+		Validator: regexp.MustCompile(`(?i)^[a-f0-9]{60,}$`)},
 
 	// ── Framework specific secret keys ────────────────────────────────────────
 	{ID: "django-secret-key", Description: "Django SECRET_KEY assignment", Prefix: "SECRET_KEY =", Severity: "HIGH"},
@@ -320,13 +327,17 @@ type Match struct {
 }
 
 // Build constructs an Aho-Corasick automaton from the given signatures.
-// It lowercases prefixes so that matching is case-insensitive.
+// It lowercases prefixes so that matching is case-insensitive, and copies the
+// input slice so callers' slices (such as BuiltinSignatures) are never mutated.
 func Build(sigs []Signature) *Automaton {
+	localSigs := make([]Signature, len(sigs))
+	copy(localSigs, sigs)
+
 	// Pre-allocate capacity to the maximum possible nodes (sum of prefix lengths + 1)
 	// capped at 65536 to avoid expensive slice growth and re-allocations.
 	maxNodes := 1
-	for i := range sigs {
-		maxNodes += len(sigs[i].Prefix)
+	for i := range localSigs {
+		maxNodes += len(localSigs[i].Prefix)
 	}
 	if maxNodes > 65536 {
 		maxNodes = 65536
@@ -334,14 +345,27 @@ func Build(sigs []Signature) *Automaton {
 	nodes := make([]acNode, 1, maxNodes) // Index 0 is root
 
 	// Phase 1: insert all prefixes into the trie.
-	for i := range sigs {
-		sig := &sigs[i]
+	for i := range localSigs {
+		sig := &localSigs[i]
+		lowerPrefix := strings.ToLower(sig.Prefix)
+		if len(lowerPrefix) == 0 {
+			continue
+		}
+		hasNonASCII := false
+		for j := 0; j < len(lowerPrefix); j++ {
+			if lowerPrefix[j] >= alphabetSize {
+				hasNonASCII = true
+				break
+			}
+		}
+		if hasNonASCII {
+			continue // Reject non-ASCII prefixes cleanly instead of inserting partial/root matches
+		}
+
 		sig.IsAssignmentOrKeyword = isAssignmentOrKeyword(sig)
 		cur := uint16(0)
-		for _, b := range []byte(strings.ToLower(sig.Prefix)) {
-			if b >= alphabetSize {
-				continue // Skip non-ASCII characters in prefixes if any exist
-			}
+		for j := 0; j < len(lowerPrefix); j++ {
+			b := lowerPrefix[j]
 			if nodes[cur].children[b] == 0 {
 				if len(nodes) >= 65535 {
 					panic("trie: state space limit (65535 nodes) exceeded. migrate node pointers to uint32")

@@ -1,5 +1,6 @@
 # GoReleaser configuration for Crenox Community Edition
 # Documentation: https://goreleaser.com
+# Note: Official GitHub Releases are currently built via .github/workflows/ci.yml (raw binaries).
 
 version: 2
 
@@ -19,22 +20,37 @@ builds:
       - linux
       - darwin
       - windows
+      - android
     goarch:
       - amd64
       - arm64
+      - arm
+    ignore:
+      - goos: darwin
+        goarch: arm
+      - goos: windows
+        goarch: arm
+      - goos: windows
+        goarch: arm64
+      - goos: android
+        goarch: amd64
+      - goos: android
+        goarch: arm
     ldflags:
       - -s -w
-      - -X github.com/crenoxhq/crenox/v2/pkg/version.Version={{.Version}}
+      - -X github.com/crenoxhq/crenox/v2/pkg/version.Version=v{{.Version}}
       - -X github.com/crenoxhq/crenox/v2/pkg/version.Commit={{.ShortCommit}}
       - -X github.com/crenoxhq/crenox/v2/pkg/version.Date={{.Date}}
 
 archives:
   - id: default
-    name_template: "{{ .ProjectName }}-{{ .Version }}-{{ .Os }}-{{ .Arch }}"
-    format: tar.gz
+    name_template: "{{ .ProjectName }}-v{{ .Version }}-{{ .Os }}-{{ .Arch }}"
+    formats:
+      - tar.gz
     format_overrides:
       - goos: windows
-        format: zip
+        formats:
+          - zip
     files:
       - README.md
       - LICENSE
@@ -42,6 +58,7 @@ archives:
 
 checksum:
   name_template: "checksums.txt"
+  split: true
 
 snapshot:
   version_template: "{{ incpatch .Version }}-snapshot"

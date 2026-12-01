@@ -10,7 +10,7 @@
 #   curl ... | bash -s -- --global          # Install binary & set global Git hook
 #   curl ... | bash -s -- --local           # Install binary & protect current repo
 #   curl ... | bash -s -- --no-hook         # Install binary only
-#   curl ... | bash -s -- --version=v2.1.11 # Pin to a specific version
+#   curl ... | bash -s -- --version=v2.2.0 # Pin to a specific version
 #   curl ... | bash -s -- --dir=/custom/bin # Custom install directory
 #   curl ... | bash -s -- --skip-verify     # Bypass SHA-256 verification
 # ─────────────────────────────────────────────────────────────────────────────
@@ -27,6 +27,9 @@ MODE_FLAG=""
 CUSTOM_VERSION="${CRENOX_VERSION:-}"
 CUSTOM_DIR="${CRENOX_DIR:-}"
 SKIP_VERIFY=false
+if [ "${CRENOX_SKIP_VERIFY:-0}" = "1" ] || [ "${CRENOX_SKIP_VERIFY:-}" = "true" ]; then
+    SKIP_VERIFY=true
+fi
 QUIET=false
 USE_SUDO=false
 HOOK_STATUS="Not configured"
@@ -120,7 +123,7 @@ Options:
   --global             Install binary & configure global Git hook for all repos
   --local              Install binary & configure hook for current repository
   --no-hook            Install binary only (skip Git hook configuration)
-  --version=<tag>      Install specific version (e.g. --version=v2.1.7)
+  --version=<tag>      Install specific version (e.g. --version=v2.2.0)
   --dir=<path>         Install executable into custom directory
   --skip-verify        Skip cryptographic SHA-256 checksum verification
   -q, --quiet          Minimal output (suppress banner and non-essential logs)
@@ -129,6 +132,7 @@ Options:
 Environment Variables:
   CRENOX_VERSION       Version to install (overridden by --version)
   CRENOX_DIR           Installation directory (overridden by --dir)
+  CRENOX_SKIP_VERIFY   Set to 1 to bypass SHA-256 verification (not recommended)
   NO_COLOR             Disable colored output when set
 
 EOF
@@ -245,7 +249,7 @@ resolve_version() {
         fi
         # Validate format
         if [[ ! "${TARGET_TAG}" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-zA-Z0-9.]+)?$ ]]; then
-            error "Invalid version format: '${CUSTOM_VERSION}'. Expected format: vX.Y.Z (e.g. v2.1.7)"
+            error "Invalid version format: '${CUSTOM_VERSION}'. Expected format: vX.Y.Z (e.g. v2.2.0)"
         fi
         info "Target version specified: ${COLOR_BOLD}${TARGET_TAG}${COLOR_RESET}"
         return
@@ -264,7 +268,7 @@ resolve_version() {
     fi
 
     if [ -z "${TARGET_TAG}" ]; then
-        error "Could not resolve latest release version from GitHub.\nPlease check your connection or specify explicitly: curl ... | bash -s -- --version=v2.1.7"
+        error "Could not resolve latest release version from GitHub.\nPlease check your connection or specify explicitly: curl ... | bash -s -- --version=v2.2.0"
     fi
 
     info "Resolved latest version: ${COLOR_BOLD}${TARGET_TAG}${COLOR_RESET}"
@@ -290,7 +294,7 @@ verify_checksum() {
     local release_filename="$2"
 
     if [ "${SKIP_VERIFY}" = true ]; then
-        warn "Skipping checksum verification as requested (--skip-verify)."
+        warn "Skipping checksum verification as requested (--skip-verify / CRENOX_SKIP_VERIFY)."
         return 0
     fi
 
@@ -301,27 +305,31 @@ verify_checksum() {
     local expected_hash=""
 
     if http_download "${checksums_url}" "${checksums_file}" 2>/dev/null; then
-        expected_hash=$(grep -E "[[:space:]]${release_filename}\$" "${checksums_file}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)
-    elif http_download "${single_sha_url}" "${single_sha_file}" 2>/dev/null; then
-        expected_hash=$(awk '{print $1}' "${single_sha_file}" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+        expected_hash=$(awk -v target="${release_filename}" '$2 == target || $2 == "*"target {print $1; exit}' "${checksums_file}" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+    fi
+    if [ -z "${expected_hash}" ] && http_download "${single_sha_url}" "${single_sha_file}" 2>/dev/null; then
+        expected_hash=$(awk '{print $1; exit}' "${single_sha_file}" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
     fi
 
-    if [ -n "${expected_hash}" ]; then
-        info "Verifying SHA-256 cryptographic integrity..."
-        local actual_hash=""
-        if ! actual_hash=$(compute_sha256 "${bin_path}"); then
-            warn "No SHA-256 tool available to compute hash. Skipping checksum verification."
-            return 0
-        fi
-        actual_hash=$(echo "${actual_hash}" | tr '[:upper:]' '[:lower:]')
-
-        if [ "${actual_hash}" != "${expected_hash}" ]; then
-            error "SHA-256 checksum mismatch!\n  Expected: ${expected_hash}\n  Actual:   ${actual_hash}\nThe download may be incomplete or corrupted."
-        fi
-        success "SHA-256 checksum verified: ${COLOR_DIM}${actual_hash:0:16}...${COLOR_RESET}"
-    else
-        info "Checksum file not available for this release; relying on binary self-test."
+    if [ -z "${expected_hash}" ]; then
+        error "Could not fetch SHA-256 checksum for ${release_filename} (tried checksums.txt and ${release_filename}.sha256).\nRefusing to install unverified binary. Pass --skip-verify or set CRENOX_SKIP_VERIFY=1 to bypass (not recommended)."
     fi
+
+    if [[ ! "${expected_hash}" =~ ^[a-f0-9]{64}$ ]]; then
+        error "Invalid SHA-256 checksum format received for ${release_filename}: '${expected_hash}'.\nPass --skip-verify or set CRENOX_SKIP_VERIFY=1 to bypass (not recommended)."
+    fi
+
+    info "Verifying SHA-256 cryptographic integrity..."
+    local actual_hash=""
+    if ! actual_hash=$(compute_sha256 "${bin_path}"); then
+        error "No SHA-256 tool (sha256sum, shasum, or openssl) available to verify binary integrity.\nPass --skip-verify or set CRENOX_SKIP_VERIFY=1 to bypass (not recommended)."
+    fi
+    actual_hash=$(echo "${actual_hash}" | tr '[:upper:]' '[:lower:]')
+
+    if [ "${actual_hash}" != "${expected_hash}" ]; then
+        error "SHA-256 checksum mismatch!\n  Expected: ${expected_hash}\n  Actual:   ${actual_hash}\nThe download may be incomplete or corrupted."
+    fi
+    success "SHA-256 checksum verified: ${COLOR_DIM}${actual_hash:0:16}...${COLOR_RESET}"
 }
 
 # Select target directory for installation

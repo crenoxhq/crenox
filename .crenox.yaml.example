@@ -22,7 +22,8 @@ min_secret_length: 20
 # ── File Processing Limits ────────────────────────────────────────────────────
 
 # Maximum file size (in bytes) to fully scan. Files larger than this are
-# skipped with a warning. Default: 10485760 (10 MB)
+# skipped (logged in `crenox run`; skipped silently in `crenox scan`).
+# Default: 10485760 (10 MB)
 max_file_size_bytes: 10485760
 
 # Set to true to also scan binary files (detected via null-byte heuristic).
@@ -30,15 +31,25 @@ max_file_size_bytes: 10485760
 # Default: false
 scan_binary_files: false
 
+# Set to true to scan test, fixture, and sample-env files that are normally
+# skipped by default. (Documentation files like .md/.rst and docs/ are always
+# scanned.)
+# Default: false
+include_tests: false
+
 # ── Path Exclusions ───────────────────────────────────────────────────────────
 
 # Glob patterns (relative to repo root) to skip entirely.
 # Supports ** for recursive matching.
 #
-# Note: the following directory names are ALWAYS suppressed automatically
-# regardless of this list (they are treated as safe test/fixture data):
-#   test, tests, testdata, fixtures, __tests__, __mocks__, mock, mocks,
-#   sample, samples, docs, doc, spec, specs, seed, seeds
+# IMPORTANT: Specifying `exclude_paths` in `.crenox.yaml` REPLACES the built-in
+# default list below rather than appending to it. Keep any defaults you still
+# need when customizing this field.
+#
+# Note: test/fixture paths (test, tests, testdata, fixtures, __tests__,
+# __mocks__, mock, mocks, sample, samples, spec, specs, *_test.go, *_test.py,
+# *_test.rb, *.test.*, *.spec.*, .env.example, etc.) are suppressed by default
+# unless `include_tests: true` or `--include-tests` is passed.
 #
 exclude_paths:
   - "vendor/**"
@@ -57,25 +68,34 @@ exclude_paths:
   - "package-lock.json"
   - "pnpm-lock.yaml"
   - "yarn.lock"
+  - "bun.lock"
+  - "bun.lockb"
   - "**/locales/**"
   - "**/i18n/**"
   - "**/*.min.js"
   - "**/*.min.css"
+  - "**/go/pkg/mod/**"
+  - "**/var/lib/apt/**"
+  - "**/var/lib/dpkg/**"
+  - "**/*.ziphash"
+  - "**/.env.example"
+  - "**/.env.sample"
+  - "**/.env.template"
+  - "**/.example.env"
   # - "path/to/safe/directory/**"
 
 # Global allowlist for custom patterns or exact strings.
-# Any finding matching these globs will be silently ignored.
+# Supports exact matches, filepath.Match globs, and '*' matching across '/'.
 allowlist_patterns:
   - "AKIAIOSFODNN7EXAMPLE"       # AWS example key (docs)
   - "*-dummy-token-*"            # generic test placeholder
   - "sk_test_*"                  # Stripe test keys
   - "lin_api_example*"           # Linear example tokens
   - "dapi_example*"              # Databricks example tokens
-  - "pscale_tkn_example*"        # PlanetScale example tokens
-  - "pcsk_example*"              # Pinecone example tokens
-  - "railway_example*"           # Railway example tokens
+  - "pscale_pw_example*"         # crenox:ignore - PlanetScale example password
 
 # File extensions to always skip (case-insensitive).
+# IMPORTANT: Specifying `exclude_extensions` REPLACES the built-in default list.
 exclude_extensions:
   - ".png"
   - ".jpg"
@@ -113,6 +133,13 @@ exclude_extensions:
   - ".scss"
   - ".csv"
   - ".hex"
+  - ".eml"
+  - ".msg"
+  - ".mbox"
+  - ".vcf"
+  - ".ics"
+  - ".cache"
+  - ".ziphash"
   - ".pb.go"
   - ".gen.go"
   - ".g.go"
@@ -136,15 +163,29 @@ fail_fast: false
 # Default: false
 verbose: false
 
+# ── Custom Signatures ─────────────────────────────────────────────────────────
+
+# User-defined Aho-Corasick pattern rules compiled alongside built-in signatures.
+# Validated on startup: IDs must be unique, prefixes must be non-empty ASCII,
+# severity must be CRITICAL, HIGH, MEDIUM, or LOW (defaults to HIGH), and regex
+# (if provided) must compile.
+# custom_signatures:
+#   - id: "internal-api-key"
+#     description: "Proprietary internal service credential"
+#     prefix: "mycompany_key_"
+#     severity: "CRITICAL"
+#     regex: "^mycompany_key_[a-zA-Z0-9]{32}$"
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Automatic False-Positive Suppressions (v2.1.4+, no config needed)
+# Automatic False-Positive Suppressions (no config needed)
 # ─────────────────────────────────────────────────────────────────────────────
 # The following are filtered automatically without any configuration:
 #
-#   • Rust/C++ generic type tokens  — Option<u64>, Vec<T>, etc.
+#   • Unquoted Rust/C++ generic types — Option<u64>, Vec<T>, etc.
 #   • Lowercase snake_case identifiers — pass_summaries, token_budget, etc.
 #   • Git commit SHAs (20 or 40 hex chars) — dependency pinning references
 #   • YAML/config key names without values — api-key:, auth-token:, etc.
-#   • Files inside seed/ or seeds/ directories
+#   • Python descriptor filters — ConfigAttribute[...], ConfigAttribute(...)
 #   • Python asyncio named parameters — return_when=asyncio.FIRST_COMPLETED
+#   • SOPS encrypted blocks (ENC[...]) & Age public keys (age1...)
 # ─────────────────────────────────────────────────────────────────────────────

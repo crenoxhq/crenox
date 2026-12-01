@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/crenoxhq/crenox/v2/internal/trie"
 )
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -22,15 +24,19 @@ import (
 
 // safeVariableWords are substrings (case-insensitive) that, when found in the
 // *variable name portion* of a line, indicate intentionally fake/test data.
-// We intentionally do NOT include words like "key", "token", "secret" here
-// because those are normal variable names for real credentials.
+// Unambiguous words are matched via substring; short words that appear inside
+// real words (e.g. "test" in "attestation"/"latest", "demo" in "demographics")
+// are matched strictly on identifier word boundaries.
 var safeVariableWords = []string{
-	"dummy", "fake", "mock", "placeholder",
-	"sample", "fixture", "stub", "lorem", "foobar",
+	"placeholder", "fixture", "lorem", "foobar",
 	"your_", "your-", "insert_", "replace_", "changeme",
 	"redacted", "sanitized", "censored",
-	"test", "example", "demo", "alphabet", "charset",
-	"digits", "table", "chars", "temp_", "tmp_",
+	"example", "alphabet", "charset",
+	"digits", "chars", "temp_", "tmp_",
+}
+
+var safeVariableBoundaryWords = []string{
+	"test", "demo", "sample", "table", "stub", "mock", "fake", "dummy",
 }
 
 // safeCommentPrefixes are line prefixes (after trimming whitespace) that
@@ -43,19 +49,18 @@ var safeCommentPrefixes = []string{
 var safeFileSegments = map[string]bool{
 	"test": true, "tests": true, "testdata": true, "fixtures": true,
 	"__tests__": true, "__mocks__": true, "mock": true, "mocks": true,
-	"sample": true, "samples": true, "docs": true, "doc": true,
-	"spec": true, "specs": true, "seed": true, "seeds": true,
-	"sumdb": true, "download": true, "apt": true, "dpkg": true,
+	"sample": true, "samples": true,
+	"spec": true, "specs": true,
+	"sumdb": true, "apt": true, "dpkg": true,
 	"node_modules": true, "vendor": true,
 }
 
-// safeFileSuffixes are filename substrings that indicate the file is a test or doc.
+// safeFileSuffixes are filename substrings that indicate the file is a test or example template.
 var safeFileSuffixes = []string{
 	"_test.go", "_spec.rb", ".test.js", ".spec.js", ".test.ts", ".spec.ts",
 	".test.tsx", ".spec.tsx", ".test.jsx", ".spec.jsx",
 	"_spec.js", "_spec.ts", "_spec.tsx", "_spec.jsx",
-	"readme", ".md", ".rst", ".supp", ".po", ".pot", ".mo", ".xliff",
-	".ziphash", ".sum", "go.sum",
+	"_test.py", "_test.rb",
 	".env.example", ".env.sample", ".env.template", ".example.env",
 }
 
@@ -65,8 +70,19 @@ var commonPlaceholders = []string{
 	"your-discord", "your-glm", "your-baidu", "actual-key", "actual-openai",
 	"actual-anthropic", "secret-token", "bot-token", "xxx",
 	"not-a-real", "changeme", "lorem", "your-password", "your-secret-token",
-	"your_secret_token", "demo-",
+	"your_secret_token", "yourtoken", "demo-", "****",
 }
+
+// criticalTier1Sigs maps built-in CRITICAL Tier 1 signature IDs for O(1) lookup.
+var criticalTier1Sigs = func() map[string]bool {
+	m := make(map[string]bool, len(trie.BuiltinSignatures))
+	for _, sig := range trie.BuiltinSignatures {
+		if sig.Severity == "CRITICAL" {
+			m[sig.ID] = true
+		}
+	}
+	return m
+}()
 
 // commonSafeConstants provides O(1) matching for generic configuration constants.
 var commonSafeConstants = map[string]bool{
@@ -151,8 +167,9 @@ var (
 	// across all supported ciphers (AES256_GCM, CHACHA20_POLY1305, etc.).
 	sopsEncryptedBlockRE = regexp.MustCompile(`(?i)ENC\[[A-Z0-9_]+,data:[^\]]+\]`)
 
-	// agePublicKeyRE matches Age recipient public keys (Bech32 62 chars: age1 + 58 chars).
-	agePublicKeyRE = regexp.MustCompile(`(?i)^age1[0-9a-z]{58}$`)
+	// agePublicKeyRE matches Age recipient public keys (Bech32 62 chars: age1 + 58 chars,
+	// tolerating 57-59 chars in case of test fixtures).
+	agePublicKeyRE = regexp.MustCompile(`(?i)^age1[0-9a-z]{57,59}$`)
 )
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -213,6 +230,29 @@ func (d Decision) String() string {
 	}
 }
 
+// Options controls context classification behavior.
+type Options struct {
+	IncludeTests bool
+	Severity     string
+}
+
+// StripCommitPrefix removes a leading "<commit>:" prefix (7..40 lowercase hex
+// characters followed by ':') used by git history scans, while preserving
+// Windows drive letters (e.g. "C:\") and normal paths.
+func StripCommitPrefix(path string) string {
+	colonIdx := strings.IndexByte(path, ':')
+	if colonIdx < 7 || colonIdx > 40 || colonIdx+1 >= len(path) {
+		return path
+	}
+	for i := 0; i < colonIdx; i++ {
+		c := path[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return path
+		}
+	}
+	return path[colonIdx+1:]
+}
+
 // Classify inspects the context around a potential secret and returns a
 // Decision indicating whether the finding is genuine or a false positive.
 //
@@ -221,10 +261,25 @@ func (d Decision) String() string {
 //   - lineContent: the full text of the line on which the secret was found
 //   - token: the specific token that triggered the detector
 func Classify(filePath, lineContent, token, sigID string) Decision {
+	return ClassifyWithOptions(filePath, lineContent, token, sigID, Options{})
+}
+
+// ClassifyWithOptions inspects the context around a potential secret with explicit options.
+func ClassifyWithOptions(filePath, lineContent, token, sigID string, opts Options) Decision {
+	filePath = StripCommitPrefix(filePath)
 	lowerLine := strings.ToLower(lineContent)
-	
+
+	isTier1NonGeneric := sigID != "" &&
+		!strings.HasPrefix(sigID, "generic-") &&
+		sigID != "hex" && sigID != "base64" &&
+		!strings.Contains(sigID, "entropy") &&
+		!strings.Contains(sigID, "blob")
+	isCriticalTier1 := isTier1NonGeneric && (strings.EqualFold(opts.Severity, "CRITICAL") || criticalTier1Sigs[sigID])
+
 	// ── Check 0: Inline suppression directives ────────────────────────────────
-	if strings.Contains(lowerLine, "#nosec") || strings.Contains(lowerLine, "nolint") {
+	// Only honor #nosec / nolint when placed inside a comment (//, #, /*) and
+	// never suppress CRITICAL Tier 1 secrets (those require crenox:ignore).
+	if !isCriticalTier1 && hasCommentSuppressionDirective(lineContent) {
 		return SafeComment
 	}
 
@@ -355,7 +410,7 @@ func Classify(filePath, lineContent, token, sigID string) Decision {
 	// certainly an English-word identifier, not a real random secret.
 	// We skip this check for passwords, as "correct-horse-battery-staple"
 	// is a valid passphrase pattern.
-	if strings.HasPrefix(sigID, "generic-") && !strings.Contains(sigID, "password") && !strings.Contains(sigID, "pass-key") {
+	if strings.HasPrefix(sigID, "generic-") && !isGenericPasswordSig(sigID) {
 		isKebabSnake := true
 		for _, r := range token {
 			if !((r >= 'a' && r <= 'z') || r == '-' || r == '_') {
@@ -378,7 +433,7 @@ func Classify(filePath, lineContent, token, sigID string) Decision {
 	}
 
 	// ── Check 1: Safe file path ──────────────────────────────────────────────
-	if IsTestFilePath(filePath) {
+	if !opts.IncludeTests && IsTestFilePath(filePath) {
 		return SafeTestFile
 	}
 
@@ -441,6 +496,13 @@ func Classify(filePath, lineContent, token, sigID string) Decision {
 			return SafeVariableName
 		}
 	}
+	if !opts.IncludeTests {
+		for _, word := range safeVariableBoundaryWords {
+			if hasIdentifierWord(varName, word) {
+				return SafeVariableName
+			}
+		}
+	}
 
 	// ── Check 8: Short pure-alpha token ──────────────────────────────────────
 	// Very short (< 12 char) all-letter tokens are dictionary words, not secrets.
@@ -488,8 +550,10 @@ func Classify(filePath, lineContent, token, sigID string) Decision {
 	// ── Check 10: Control flow / Conditional expressions ──────────────────────
 	// Reject lines containing Rust "if let " or Go "if " conditional checks,
 	// which are code logic rather than hardcoded credentials.
-	if strings.Contains(lowerLine, "if let ") || strings.HasPrefix(strings.TrimSpace(lowerLine), "if ") {
-		return SafeVariableName
+	if !isCriticalTier1 {
+		if strings.Contains(lowerLine, "if let ") || strings.HasPrefix(strings.TrimSpace(lowerLine), "if ") {
+			return SafeVariableName
+		}
 	}
 
 	// ── Check 11: Mock/Test/Fake token values ────────────────────────────────
@@ -581,7 +645,7 @@ func Classify(filePath, lineContent, token, sigID string) Decision {
 	}
 
 	// ── Check 15: XSRF/CSRF token suppression ────────────────────────────────
-	if strings.Contains(lowerVarName, "xsrf") || strings.Contains(lowerVarName, "csrf") {
+	if !isTier1NonGeneric && (strings.Contains(lowerVarName, "xsrf") || strings.Contains(lowerVarName, "csrf")) {
 		return SafeVariableName
 	}
 
@@ -598,7 +662,7 @@ func Classify(filePath, lineContent, token, sigID string) Decision {
 	// Reject generic entropy matches when the variable name indicates it is an ID,
 	// UUID, GUID, hash, or message identifier, or points to a path/link/email.
 	if sigID == "hex" || sigID == "base64" || strings.Contains(sigID, "high-entropy") {
-		if isNonSecretVariableName(lowerVarName) {
+		if isNonSecretVariableName(varName) {
 			return SafeVariableName
 		}
 	}
@@ -681,7 +745,7 @@ func Classify(filePath, lineContent, token, sigID string) Decision {
 
 		// 2. Age Public Recipient Keys:
 		//    age1... is a public recipient key (62 characters Bech32), NOT a secret.
-		if (strings.HasPrefix(lowerToken, "age1") && len(token) == 62) || agePublicKeyRE.MatchString(token) {
+		if (strings.HasPrefix(lowerToken, "age1") && len(token) >= 61 && len(token) <= 63) || agePublicKeyRE.MatchString(token) {
 			return SafePlaceholder
 		}
 
@@ -746,6 +810,7 @@ func Classify(filePath, lineContent, token, sigID string) Decision {
 // In this case the variable name contains "SHA256" but it is on the previous line,
 // not the current one, so the regular Classify cannot see it.
 func ClassifyWithPrev(filePath, lineContent, prevLineContent, token, sigID string) Decision {
+	filePath = StripCommitPrefix(filePath)
 	if sigID != "hex" && sigID != "base64" && !strings.Contains(sigID, "high-entropy") {
 		return Real
 	}
@@ -797,6 +862,7 @@ func ClassifyWithPrev(filePath, lineContent, prevLineContent, token, sigID strin
 // fixture pattern.  This is exported for use by the scanner to skip files
 // entirely when appropriate.
 func IsTestFilePath(path string) bool {
+	path = StripCommitPrefix(path)
 	lower := strings.ToLower(path)
 
 	for _, suffix := range safeFileSuffixes {
@@ -832,20 +898,23 @@ func IsTestFilePath(path string) bool {
 			continue
 		}
 
-		if safeFileSegments[seg] {
-			return true
-		}
-		// Match directory names containing mock, fixture, testdata (e.g. mock-policy-server)
-		if strings.Contains(seg, "mock") || strings.Contains(seg, "fixture") || strings.Contains(seg, "testdata") {
-			return true
-		}
-		// Match segment containing "test" ONLY if it starts with "test" or ends with "test" or matches test directory naming:
-		// e.g. "test_", "_test", "test-", "-test", "__tests__", "testworkspace"
-		// DO NOT match words where "test" is embedded inside normal words like "latest", "fastest", "attestation", "contest", "protest", "speedtest"
+		// Directory-only test/fixture/mock checks (never treat root filenames like
+		// "mock_secret.env" or "seed" as test directories).
 		if !isLast {
-			if seg == "test" || seg == "tests" || strings.HasPrefix(seg, "test_") || strings.HasPrefix(seg, "test-") ||
+			if safeFileSegments[seg] {
+				return true
+			}
+			// Match directory names containing mock, fixture, testdata (e.g. mock-policy-server)
+			if strings.Contains(seg, "mock") || strings.Contains(seg, "fixture") || strings.Contains(seg, "testdata") {
+				return true
+			}
+			// Match standard test directory naming while avoiding non-test words like
+			// "testbed", "testimonial", "testament", "testflight", "testing", "latest".
+			if seg == "test" || seg == "tests" ||
+				strings.HasPrefix(seg, "test_") || strings.HasPrefix(seg, "test-") ||
 				strings.HasSuffix(seg, "_test") || strings.HasSuffix(seg, "-test") ||
-				(strings.HasPrefix(seg, "test") && seg != "testing" && len(seg) >= 4) {
+				seg == "test_data" || seg == "test-data" ||
+				seg == "testsuite" || seg == "test-suite" || seg == "testcases" {
 				return true
 			}
 		}
@@ -867,26 +936,17 @@ func IsSuppressed(d Decision) bool {
 // extractVarName returns the portion of a line that represents the variable
 // name immediately preceding the token.
 func extractVarName(line, token string) string {
-	// If the token itself contains '=' or ':', it is a tight assignment (e.g. key=val)
-	firstOp := strings.IndexAny(token, "=:")
-	if firstOp > 0 && firstOp < len(token)-1 {
-		lhs := strings.TrimSpace(token[:firstOp])
-		for _, prefix := range declarationPrefixes {
-			if strings.HasPrefix(strings.ToLower(lhs), prefix) {
-				lhs = lhs[len(prefix):]
-			}
-		}
-		return strings.TrimSpace(lhs)
-	}
-
 	idx := strings.LastIndex(line, token)
-	if idx < 0 {
-		return ""
+	searchLimit := idx
+	if searchLimit < 0 {
+		// Token may have had string-joining chars ('.', '+', quotes) stripped;
+		// fall back to finding the assignment operator on the line.
+		searchLimit = len(line)
 	}
 
-	// Search backwards from the token's start to find the closest assignment operator
+	// Search backwards from the token's start (or end of line) to find the closest assignment operator
 	opIdx := -1
-	for i := idx - 1; i >= 0; i-- {
+	for i := searchLimit - 1; i >= 0; i-- {
 		if line[i] == '=' || line[i] == ':' {
 			// Check if it is a double comparison like == or !=
 			if line[i] == '=' {
@@ -906,6 +966,12 @@ func extractVarName(line, token string) string {
 				} else {
 					continue
 				}
+			}
+			if idx < 0 {
+				// When falling back across the full line, take the earliest assignment operator
+				// so '=' inside RHS values (e.g. query strings) doesn't mask the LHS variable.
+				opIdx = i
+				continue
 			}
 			opIdx = i
 			break
@@ -943,6 +1009,33 @@ func extractVarName(line, token string) string {
 			return lhs[:end+1]
 		}
 		return lhs
+	}
+
+	// Fallback: if no assignment preceded token on the line, check if token itself
+	// is a tight key=val assignment with a plain identifier LHS.
+	firstOp := strings.IndexAny(token, "=:")
+	if firstOp > 0 && firstOp < len(token)-1 {
+		isDoubleEq := token[firstOp] == '=' && token[firstOp+1] == '='
+		if !isDoubleEq {
+			lhs := strings.TrimSpace(token[:firstOp])
+			for _, prefix := range declarationPrefixes {
+				if strings.HasPrefix(strings.ToLower(lhs), prefix) {
+					lhs = lhs[len(prefix):]
+				}
+			}
+			lhs = strings.TrimSpace(lhs)
+			isIdent := len(lhs) > 0
+			for i := 0; i < len(lhs); i++ {
+				c := lhs[i]
+				if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+					isIdent = false
+					break
+				}
+			}
+			if isIdent {
+				return lhs
+			}
+		}
 	}
 
 	return ""
@@ -1104,40 +1197,168 @@ func isVariableReference(token string) bool {
 	return false
 }
 
+// isGenericPasswordSig reports whether sigID is any generic password/pass/pwd rule.
+func isGenericPasswordSig(sigID string) bool {
+	return sigID == "generic-password-key" ||
+		strings.Contains(sigID, "password") ||
+		strings.HasPrefix(sigID, "generic-pass-") ||
+		strings.HasPrefix(sigID, "generic-pwd-")
+}
+
+// hasCommentSuppressionDirective reports whether lineContent contains "#nosec"
+// or "nolint" inside a comment (//, #, or /* ... */) outside string literals.
+func hasCommentSuppressionDirective(lineContent string) bool {
+	inQuote := false
+	var quoteChar byte
+	for i := 0; i < len(lineContent); i++ {
+		b := lineContent[i]
+		if inQuote {
+			if b == quoteChar {
+				bs := 0
+				for j := i - 1; j >= 0 && lineContent[j] == '\\'; j-- {
+					bs++
+				}
+				if bs%2 == 0 {
+					inQuote = false
+				}
+			}
+			continue
+		}
+		if b == '"' || b == '\'' || b == '`' {
+			inQuote = true
+			quoteChar = b
+			continue
+		}
+		if b == '/' && i+1 < len(lineContent) {
+			if lineContent[i+1] == '/' && (i == 0 || lineContent[i-1] != ':') {
+				lowerComment := strings.ToLower(lineContent[i:])
+				return strings.Contains(lowerComment, "#nosec") || strings.Contains(lowerComment, "nolint")
+			}
+			if lineContent[i+1] == '*' {
+				end := strings.Index(lineContent[i+2:], "*/")
+				var commentBody string
+				if end >= 0 {
+					commentBody = lineContent[i : i+2+end+2]
+				} else {
+					commentBody = lineContent[i:]
+				}
+				lowerComment := strings.ToLower(commentBody)
+				if strings.Contains(lowerComment, "#nosec") || strings.Contains(lowerComment, "nolint") {
+					return true
+				}
+				if end >= 0 {
+					i += 2 + end + 1
+					continue
+				}
+				return false
+			}
+		}
+		if b == '#' {
+			lowerComment := strings.ToLower(lineContent[i:])
+			return strings.Contains(lowerComment, "#nosec") || strings.Contains(lowerComment, "nolint")
+		}
+	}
+	return false
+}
+
+// hasIdentifierWord reports whether varName contains target (lowercase) as a
+// standalone identifier word separated by '_', '-', '.', digits, or camelCase boundaries.
+func hasIdentifierWord(varName, target string) bool {
+	if varName == "" || target == "" {
+		return false
+	}
+	n := len(varName)
+	start := -1
+	for i := 0; i <= n; i++ {
+		var isBoundary bool
+		if i == n {
+			isBoundary = true
+		} else {
+			c := varName[i]
+			isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			if !isLetter {
+				isBoundary = true
+			} else if start >= 0 && c >= 'A' && c <= 'Z' {
+				prev := varName[i-1]
+				if prev >= 'a' && prev <= 'z' {
+					// lowercase -> UPPERCASE transition (e.g. myTestKey)
+					isBoundary = true
+				} else if i+1 < n && varName[i+1] >= 'a' && varName[i+1] <= 'z' {
+					// ACRONYMWord transition (e.g. APITestKey -> API | Test | Key)
+					isBoundary = true
+				}
+			}
+		}
+
+		if isBoundary {
+			if start >= 0 && i-start == len(target) && strings.EqualFold(varName[start:i], target) {
+				return true
+			}
+			if i < n {
+				c := varName[i]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+					start = i
+				} else {
+					start = -1
+				}
+			}
+		} else if start == -1 {
+			start = i
+		}
+	}
+	return false
+}
+
 // isNonSecretVariableName returns true when the variable name clearly represents
 // a non-secret identifier (like a UUID, checksum, digest, link, path, URL, host,
 // model, or etag), while ensuring legitimate credentials (e.g. valid_token,
-// paid_api_key, guard_secret) are never suppressed.
-func isNonSecretVariableName(lowerVarName string) bool {
-	if lowerVarName == "" {
+// paid_api_key, guard_secret, provider_pwd) are never suppressed.
+func isNonSecretVariableName(varName string) bool {
+	if varName == "" {
 		return false
 	}
+	lowerVarName := strings.ToLower(varName)
 
 	// If the variable name explicitly indicates a credential, it is NOT a safe non-secret variable.
 	if strings.Contains(lowerVarName, "secret") || strings.Contains(lowerVarName, "password") ||
-		strings.Contains(lowerVarName, "pass") || strings.Contains(lowerVarName, "token") ||
-		strings.Contains(lowerVarName, "key") || strings.Contains(lowerVarName, "cred") ||
-		strings.Contains(lowerVarName, "auth") || strings.Contains(lowerVarName, "api") {
+		strings.Contains(lowerVarName, "pass") || strings.Contains(lowerVarName, "pwd") ||
+		strings.Contains(lowerVarName, "token") || strings.Contains(lowerVarName, "key") ||
+		strings.Contains(lowerVarName, "cred") || strings.Contains(lowerVarName, "auth") ||
+		strings.Contains(lowerVarName, "api") {
 		return false
 	}
 
-	// Direct matching for common non-credential identifiers across camelCase, snake_case, kebab-case
-	if strings.Contains(lowerVarName, "id") || strings.Contains(lowerVarName, "uuid") ||
-		strings.Contains(lowerVarName, "guid") || strings.Contains(lowerVarName, "hash") ||
-		strings.Contains(lowerVarName, "md5") || strings.Contains(lowerVarName, "sha") ||
-		strings.Contains(lowerVarName, "checksum") || strings.Contains(lowerVarName, "fingerprint") ||
-		strings.Contains(lowerVarName, "digest") || strings.Contains(lowerVarName, "workspace") ||
-		strings.Contains(lowerVarName, "path") || strings.Contains(lowerVarName, "dir") ||
-		strings.Contains(lowerVarName, "folder") || strings.Contains(lowerVarName, "url") ||
-		strings.Contains(lowerVarName, "uri") || strings.Contains(lowerVarName, "host") ||
-		strings.Contains(lowerVarName, "link") || strings.Contains(lowerVarName, "email") ||
-		strings.Contains(lowerVarName, "useragent") || strings.Contains(lowerVarName, "user_agent") ||
-		strings.Contains(lowerVarName, "ua") || strings.Contains(lowerVarName, "device") ||
+	// Unambiguous multi-char non-credential identifier substrings.
+	if strings.Contains(lowerVarName, "uuid") || strings.Contains(lowerVarName, "guid") ||
+		strings.Contains(lowerVarName, "hash") || strings.Contains(lowerVarName, "checksum") ||
+		strings.Contains(lowerVarName, "fingerprint") || strings.Contains(lowerVarName, "digest") ||
+		strings.Contains(lowerVarName, "workspace") || strings.Contains(lowerVarName, "folder") ||
+		strings.Contains(lowerVarName, "email") || strings.Contains(lowerVarName, "useragent") ||
+		strings.Contains(lowerVarName, "user_agent") || strings.Contains(lowerVarName, "device") ||
 		strings.Contains(lowerVarName, "model") || strings.Contains(lowerVarName, "etag") ||
-		strings.Contains(lowerVarName, "version") || strings.Contains(lowerVarName, "sig") ||
-		strings.Contains(lowerVarName, "integrity") || strings.Contains(lowerVarName, "h1") ||
-		strings.Contains(lowerVarName, "h2") || strings.Contains(lowerVarName, "sri") {
+		strings.Contains(lowerVarName, "version") || strings.Contains(lowerVarName, "integrity") ||
+		strings.Contains(lowerVarName, "dependency") || strings.Contains(lowerVarName, "dependencies") {
 		return true
+	}
+
+	// Short identifiers matched strictly on word/camelCase boundaries so substrings
+	// like "id" in "provider_pwd", "dir" in "redirect", "sha" in "shared", or "sig" in "signature"
+	// cannot override real variable names.
+	boundaryNonSecrets := []string{
+		"id", "ids", "dir", "dirs", "sha", "md5", "sig", "ua",
+		"path", "url", "uri", "host", "link", "h", "sri",
+	}
+	for _, w := range boundaryNonSecrets {
+		if w == "h" {
+			// Match h1 / h2 specifically
+			if hasIdentifierWord(varName, "h") && (strings.Contains(lowerVarName, "h1") || strings.Contains(lowerVarName, "h2")) {
+				return true
+			}
+			continue
+		}
+		if hasIdentifierWord(varName, w) {
+			return true
+		}
 	}
 
 	return false

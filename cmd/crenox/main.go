@@ -1,10 +1,12 @@
 // Package main implements the Crenox CLI — a `cobra`-based command dispatcher
 // that exposes:
 //
-//	crenox run     — the core pre-commit hook (default)
-//	crenox install — install the hook into a git repository
-//	crenox version — print build metadata
-//	crenox scan    — scan an arbitrary file or directory (ad-hoc mode)
+//	crenox run       — run pre-commit scan on staged files
+//	crenox scan      — scan an arbitrary file, directory, or git history
+//	crenox install   — install the hook into a git repository
+//	crenox uninstall — remove Crenox binary, hooks, and configuration
+//	crenox update    — update Crenox to the latest release
+//	crenox version   — print build metadata
 package main
 
 import (
@@ -41,7 +43,7 @@ func main() {
 It scans source code to prevent commits containing API keys, private keys, passwords,
 and sensitive tokens using a three-tier pipeline:
 
-  Tier 1 (PATTERN)   — Aho-Corasick automaton matching 125+ secret signatures in O(n) time
+  Tier 1 (PATTERN)   — Aho-Corasick automaton matching 135+ secret signatures in O(n) time
   Tier 2 (ENTROPY)   — Shannon entropy analysis with Look-Up Table (LUT) acceleration
   Tier 3 (CONTEXT)   — Context classifier suppressing false positives from comments and tests
 
@@ -53,11 +55,14 @@ Commands:
   crenox update               Update Crenox to the latest release version.
   crenox version              Print version and build metadata.
 
-Flags:
+Common Subcommand Flags (available on 'run' and 'scan'):
   -c, --config string         Path to .crenox.yaml configuration file.
   -f, --format string         Output format: pretty | json | plain | sarif | gitlab-sast (default "pretty").
   -v, --verbose               Enable verbose diagnostic output.
-  -h, --help                  Help for crenox.
+      --include-tests         Scan test, fixture, and documentation files normally skipped.
+      --fail-fast             Stop scanning after the first finding.
+
+Run 'crenox <command> --help' for all flags accepted by a specific command.
 
 Maintained by: CrenoxHQ | https://github.com/crenoxhq/crenox`,
 		Version:       version.Version,

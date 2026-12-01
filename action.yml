@@ -7,13 +7,13 @@ branding:
 
 inputs:
   version:
-    description: 'Crenox version to install (e.g., latest, v2.0.4).'
+    description: 'Crenox version to install (e.g., latest, v2.2.0).'
     required: false
     default: 'latest'
   args:
-    description: 'Arguments to pass to the Crenox CLI (e.g., "." to scan staging/workspace, "--history" for git log scan).'
+    description: 'Arguments to pass to the Crenox CLI (e.g., "-r ." for recursive workspace scan, "--history ." for git log scan).'
     required: false
-    default: '.'
+    default: '-r .'
   sarif:
     description: 'Set to "true" to export scan results to a SARIF report named "crenox-results.sarif".'
     required: false
@@ -25,8 +25,8 @@ runs:
     - name: Set up Go environment
       uses: actions/setup-go@v5
       with:
-        go-version: '>=1.22'
-        cache: true
+        go-version: '>=1.23'
+        cache: false
 
     - name: Install Crenox CLI
       shell: bash
