@@ -690,7 +690,6 @@ func (s *Scanner) ScanReaderErr(filePath string, r io.Reader) ([]Finding, error)
 			if !skippingOversized && len(leftover) > 0 {
 				lineNum++
 				processLine(leftover)
-				leftover = leftover[:0]
 			}
 			break
 		}

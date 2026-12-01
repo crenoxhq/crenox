@@ -810,7 +810,6 @@ func ClassifyWithOptions(filePath, lineContent, token, sigID string, opts Option
 // In this case the variable name contains "SHA256" but it is on the previous line,
 // not the current one, so the regular Classify cannot see it.
 func ClassifyWithPrev(filePath, lineContent, prevLineContent, token, sigID string) Decision {
-	filePath = StripCommitPrefix(filePath)
 	if sigID != "hex" && sigID != "base64" && !strings.Contains(sigID, "high-entropy") {
 		return Real
 	}
